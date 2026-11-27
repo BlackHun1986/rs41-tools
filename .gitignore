@@ -28,3 +28,6 @@ Makefile
 *.tmp
 # 테스트가 만든 임시 파일
 /tests/_tmp/
+
+build-pi/
+build-aarch64/

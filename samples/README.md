@@ -12,3 +12,6 @@
 | `sample_xdata_blocks.txt` | XDATA 원시 헥스 예시 (0x01, 0x05, 0x08, 다중 블록) |
 
 XDATA 값의 물리량 변환 파서는 아직 없습니다(TBD).
+
+| `eg_xdata_4C01_reference.csv` | EG(0x4C) 변환 참조표 (16행, 실제 샘플 값) |
+| `sample_eg_flight.csv` | 위 XDATA 를 넣은 합성 비행 로그 (고도 등은 가상) |

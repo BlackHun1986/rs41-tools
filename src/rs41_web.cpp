@@ -1,0 +1,593 @@
+// rs41_web.cpp
+// Raspberry Pi (또는 Linux) 에서 동작하는 RS41 웹 뷰어.
+// 유선 LAN 의 PC 브라우저에서 http://<pi-ip>:8080 으로 연다.
+// 데이터: 수신기의 일별 CSV 및/또는 rs41_receiver_pi 의 UDP JSON.
+// 정적 UI 는 CDN 없이 web/ 또는 내장 리소스로 제공한다.
+
+#include "rs41_common.hpp"
+#include "rs41_csv.hpp"
+#include "rs41_rx_runtime.hpp"
+#include "xdata.hpp"
+
+#ifndef CPPHTTPLIB_THREAD_POOL_COUNT
+#define CPPHTTPLIB_THREAD_POOL_COUNT 4
+#endif
+#include "httplib.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <sstream>
+#include <thread>
+#include <deque>
+#include <atomic>
+#include <cstdio>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
+namespace fs = std::filesystem;
+using rs41rx::Logger;
+using rs41rx::g_stop;
+
+static std::string json_escape(const std::string& s) {
+    std::string o;
+    o.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n"; break;
+            case '\r': o += "\\r"; break;
+            case '\t': o += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    o += buf;
+                } else {
+                    o += static_cast<char>(c);
+                }
+        }
+    }
+    return o;
+}
+
+static std::string json_num(double v, int prec) {
+    if (!std::isfinite(v)) return "null";
+    return rs41::fmt_num(v, prec);
+}
+
+static std::string json_int(int v, int invalid = -1) {
+    if (v == invalid) return "null";
+    return std::to_string(v);
+}
+
+static std::string point_json(const rs41::Telemetry& t) {
+    std::ostringstream o;
+    o << "{\"timestamp\":\"" << json_escape(t.timestamp) << "\""
+      << ",\"serial\":\"" << json_escape(t.serial) << "\""
+      << ",\"frame\":" << json_int(t.frame)
+      << ",\"lat\":" << json_num(t.lat, 5)
+      << ",\"lon\":" << json_num(t.lon, 5)
+      << ",\"alt\":" << json_num(t.alt, 1)
+      << ",\"temp\":" << json_num(t.temp, 1)
+      << ",\"humidity\":" << json_num(t.humidity, 1)
+      << ",\"pressure\":" << json_num(t.pressure, 2)
+      << ",\"snr\":" << json_num(t.snr, 1)
+      << ",\"vel_v\":" << json_num(t.vel_v, 1)
+      << ",\"freq_mhz\":" << json_num(t.freq_mhz, 3)
+      << ",\"aux\":\"" << json_escape(t.aux_data) << "\""
+      << ",\"xdata_ids\":\"" << json_escape(t.xdata_ids) << "\"}";
+    return o.str();
+}
+
+static std::string xdata_latest_json(const std::vector<rs41::Telemetry>& rows) {
+    std::map<uint8_t, rs41::XdataBlock> last;
+    std::vector<rs41::XdataBlock> unknown;
+    for (const auto& r : rows) {
+        for (const auto& b : rs41::parse_xdata(r.aux_data)) {
+            if (b.has_id) last[b.id] = b;
+            else unknown.push_back(b);
+        }
+    }
+    std::ostringstream o;
+    o << "[";
+    bool first = true;
+    auto emit = [&](const rs41::XdataBlock& b) {
+        if (!first) o << ",";
+        first = false;
+        o << "{\"id\":\"" << (b.has_id ? rs41::format_id_hex(b.id) : "")
+          << "\",\"name\":\"" << json_escape(b.instrument_name)
+          << "\",\"hex\":\"" << json_escape(b.hex)
+          << "\",\"decoded\":\"" << json_escape(b.decoded) << "\"}";
+    };
+    for (const auto& kv : last) emit(kv.second);
+    if (!unknown.empty()) emit(unknown.back());
+    o << "]";
+    return o.str();
+}
+
+static std::string status_from_rows(const std::vector<rs41::Telemetry>& rows,
+                                    const std::string& source, bool live) {
+    rs41::Telemetry t;
+    if (!rows.empty()) t = rows.back();
+    std::ostringstream o;
+    o << "{\"serial\":\"" << json_escape(t.serial) << "\""
+      << ",\"freq_mhz\":" << json_num(t.freq_mhz, 3)
+      << ",\"frame\":" << json_int(t.frame)
+      << ",\"last_frame\":\"" << json_escape(t.timestamp) << "\""
+      << ",\"snr\":" << json_num(t.snr, 1)
+      << ",\"lat\":" << json_num(t.lat, 5)
+      << ",\"lon\":" << json_num(t.lon, 5)
+      << ",\"alt\":" << json_num(t.alt, 1)
+      << ",\"temp\":" << json_num(t.temp, 1)
+      << ",\"humidity\":" << json_num(t.humidity, 1)
+      << ",\"pressure\":" << json_num(t.pressure, 2)
+      << ",\"source\":\"" << json_escape(source) << "\""
+      << ",\"live\":" << (live ? "true" : "false")
+      << "}";
+    return o.str();
+}
+
+struct CachedCsv {
+    fs::file_time_type mtime{};
+    rs41::CsvLoad load;
+    bool ok = false;
+};
+
+class Store {
+public:
+    std::string output_dir;
+    Logger* log = nullptr;
+
+    std::vector<rs41::Telemetry> live;
+    bool live_dirty = false;
+    std::mutex mu;
+
+    std::map<std::string, CachedCsv> cache;  // key = basename
+
+    void push_live(rs41::Telemetry t) {
+        std::lock_guard<std::mutex> g(mu);
+        if (!live.empty() && !t.serial.empty() && !live.back().serial.empty() &&
+            t.serial != live.back().serial) {
+            live.clear();
+        }
+        live.push_back(std::move(t));
+        if (live.size() > 20000) live.erase(live.begin(), live.begin() + 2000);
+        live_dirty = true;
+    }
+
+    bool has_live() {
+        std::lock_guard<std::mutex> g(mu);
+        return !live.empty();
+    }
+
+    std::vector<rs41::Telemetry> copy_live() {
+        std::lock_guard<std::mutex> g(mu);
+        return live;
+    }
+
+    bool take_dirty() {
+        std::lock_guard<std::mutex> g(mu);
+        const bool d = live_dirty;
+        live_dirty = false;
+        return d;
+    }
+
+    std::string safe_path(const std::string& file) const {
+        if (file.empty() || file == "live") return "";
+        const fs::path p(file);
+        if (p.has_parent_path() || file.find("..") != std::string::npos) return "";
+        const fs::path full = fs::path(output_dir) / p.filename();
+        std::error_code ec;
+        const auto canon = fs::weakly_canonical(full, ec);
+        const auto root = fs::weakly_canonical(output_dir, ec);
+        if (ec) return "";
+        const std::string cs = canon.string(), rs = root.string();
+        if (cs.size() < rs.size() || cs.compare(0, rs.size(), rs) != 0) return "";
+        if (!fs::exists(canon) || !fs::is_regular_file(canon)) return "";
+        return canon.string();
+    }
+
+    const CachedCsv* get_csv(const std::string& basename) {
+        const std::string path = safe_path(basename);
+        if (path.empty()) return nullptr;
+        std::error_code ec;
+        const auto mt = fs::last_write_time(path, ec);
+        auto it = cache.find(basename);
+        if (it != cache.end() && it->second.ok && it->second.mtime == mt) return &it->second;
+        try {
+            CachedCsv c;
+            c.load = rs41::load_radiosonde_csv(path);
+            c.mtime = mt;
+            c.ok = true;
+            cache[basename] = std::move(c);
+            return &cache[basename];
+        } catch (const std::exception& e) {
+            if (log) log->warn(std::string("CSV 읽기 실패: ") + e.what());
+            return nullptr;
+        }
+    }
+
+    struct FlightInfo {
+        std::string file;
+        std::string serial;
+        std::string date;
+        int frames = 0;
+        std::string start;
+        std::string end;
+        fs::file_time_type mtime{};
+    };
+
+    std::vector<FlightInfo> list_flights() {
+        std::vector<FlightInfo> out;
+        std::error_code ec;
+        if (output_dir.empty() || !fs::is_directory(output_dir, ec)) return out;
+        for (const auto& ent : fs::directory_iterator(output_dir, ec)) {
+            if (ec || !ent.is_regular_file()) continue;
+            const auto name = ent.path().filename().string();
+            const auto ext = rs41::to_lower(ent.path().extension().string());
+            if (ext != ".csv" && ext != ".log") continue;
+            const auto* c = get_csv(name);
+            FlightInfo f;
+            f.file = name;
+            f.mtime = ent.last_write_time(ec);
+            if (c && !c->load.rows.empty()) {
+                f.frames = static_cast<int>(c->load.rows.size());
+                f.serial = c->load.rows.front().serial;
+                f.start = c->load.rows.front().timestamp;
+                f.end = c->load.rows.back().timestamp;
+                if (f.start.size() >= 10) f.date = f.start.substr(0, 10);
+            }
+            out.push_back(std::move(f));
+        }
+        std::sort(out.begin(), out.end(), [](const FlightInfo& a, const FlightInfo& b) {
+            return a.mtime > b.mtime;
+        });
+        return out;
+    }
+
+    std::string newest_file() {
+        const auto fl = list_flights();
+        if (fl.empty()) return "";
+        return fl.front().file;
+    }
+};
+
+static std::string flight_payload(const std::string& file, const std::vector<rs41::Telemetry>& rows,
+                                  const std::string& source, bool live) {
+    std::ostringstream o;
+    o << "{\"ok\":true,\"file\":\"" << json_escape(file) << "\""
+      << ",\"source\":\"" << json_escape(source) << "\""
+      << ",\"status\":" << status_from_rows(rows, source, live)
+      << ",\"xdata\":" << xdata_latest_json(rows)
+      << ",\"points\":[";
+    bool first = true;
+    // 매우 긴 로그는 샘플링하지 않고 전부 보냄(합성 샘플 ~1500행은 충분).
+    for (const auto& t : rows) {
+        if (!first) o << ",";
+        first = false;
+        o << point_json(t);
+    }
+    o << "]}";
+    return o.str();
+}
+
+static std::string find_web_root(const std::string& cli) {
+    if (!cli.empty() && fs::exists(fs::path(cli) / "index.html")) return cli;
+    const char* cands[] = {"web", "../web", "/usr/local/share/rs41-tools/web",
+                           "/usr/share/rs41-tools/web"};
+    for (const char* c : cands) {
+        if (fs::exists(fs::path(c) / "index.html")) return c;
+    }
+    return "";
+}
+
+#ifndef _WIN32
+static void udp_listen_loop(int port, Store& store, Logger& log) {
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        log.error("UDP 수신 소켓을 만들 수 없습니다.");
+        return;
+    }
+    int yes = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        log.error("UDP 포트 " + std::to_string(port) + " 바인드 실패");
+        close(fd);
+        return;
+    }
+    log.info("UDP JSON 수신 대기 중 (: " + std::to_string(port) + ")");
+    // 종료를 위해 짧은 타임아웃
+    timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 300000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    char buf[8192];
+    while (!g_stop) {
+        const ssize_t n = recvfrom(fd, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        std::string line(buf, static_cast<size_t>(n));
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        const std::string t = rs41::trim(line);
+        if (t.empty() || t[0] != '{') continue;
+        rs41::Telemetry tel;
+        if (!rs41::telemetry_from_rs41mod_json(t, tel)) continue;
+        rs41::fill_xdata_fields(tel);
+        store.push_live(std::move(tel));
+    }
+    close(fd);
+}
+#endif
+
+static void print_usage(const char* argv0) {
+    std::cout
+        << "사용법: " << argv0 << " [옵션]\n"
+        << "\n"
+        << "RS41 수신 CSV/UDP 를 웹 브라우저로 보여 줍니다.\n"
+        << "같은 유선 LAN 의 PC 에서 http://<파이IP>:8080 또는 http://raspberrypi.local:8080\n"
+        << "\n"
+        << "옵션:\n"
+        << "  --config FILE        수신기와 같은 키=값 설정 파일 (web_port, web_bind, output_dir, ...)\n"
+        << "  --output-dir DIR     CSV 디렉터리 (기본: 현재 또는 설정의 output_dir)\n"
+        << "  --port N             HTTP 포트 (기본 8080)\n"
+        << "  --bind ADDR          바인드 주소 (기본 0.0.0.0)\n"
+        << "  --web-root DIR       정적 파일 경로 (index.html, style.css, app.js)\n"
+        << "  --udp-listen PORT    수신기가 보내는 JSON UDP 를 이 포트에서 수신 (0 이면 끔)\n"
+        << "  --log-file FILE\n"
+        << "  -h, --help\n";
+}
+
+int main(int argc, char** argv) {
+    rs41rx::setup_utf8_console();
+    rs41rx::install_stop_handler();
+
+    std::string config, output_dir, bind = "0.0.0.0", web_root, log_file;
+    int port = 8080;
+    int udp_listen = 50000;
+    bool udp_listen_set = false;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto need = [&](const char* n) {
+            if (i + 1 >= argc) {
+                std::cerr << n << " 에 값이 필요합니다.\n";
+                std::exit(2);
+            }
+            return std::string(argv[++i]);
+        };
+        if (a == "-h" || a == "--help") {
+            print_usage(argv[0]);
+            return 0;
+        } else if (a == "--config") {
+            config = need("--config");
+        } else if (a == "--output-dir") {
+            output_dir = need("--output-dir");
+        } else if (a == "--port") {
+            port = std::stoi(need("--port"));
+        } else if (a == "--bind") {
+            bind = need("--bind");
+        } else if (a == "--web-root") {
+            web_root = need("--web-root");
+        } else if (a == "--udp-listen") {
+            udp_listen = std::stoi(need("--udp-listen"));
+            udp_listen_set = true;
+        } else if (a == "--log-file") {
+            log_file = need("--log-file");
+        } else {
+            std::cerr << "알 수 없는 옵션: " << a << "\n";
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (!config.empty()) {
+        rs41rx::Options opt;
+        std::string err;
+        if (!rs41rx::load_config_file(config, opt, err)) {
+            std::cerr << err << "\n";
+            return 2;
+        }
+        if (output_dir.empty()) output_dir = opt.output_dir;
+        if (log_file.empty()) log_file = opt.log_file;
+        // 웹 전용 키
+        std::ifstream in(config);
+        std::string line;
+        while (std::getline(in, line)) {
+            auto t = rs41::trim(line);
+            if (t.empty() || t[0] == '#' || t[0] == ';' || t[0] == '[') continue;
+            const auto eq = t.find('=');
+            if (eq == std::string::npos) continue;
+            const auto k = rs41::to_lower(rs41::trim(t.substr(0, eq)));
+            const auto v = rs41::trim(t.substr(eq + 1));
+            if (k == "web_port" || k == "web-port") port = std::stoi(v);
+            else if (k == "web_bind" || k == "web-bind") bind = v;
+            else if (k == "web_root" || k == "web-root") {
+                if (web_root.empty()) web_root = v;
+            } else if ((k == "udp_listen_port" || k == "udp-listen-port") && !udp_listen_set) {
+                udp_listen = std::stoi(v);
+            }
+        }
+        // CLI 재적용
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (i + 1 < argc && a == "--port") port = std::stoi(argv[++i]);
+            else if (i + 1 < argc && a == "--bind") bind = argv[++i];
+            else if (i + 1 < argc && a == "--output-dir") output_dir = argv[++i];
+            else if (i + 1 < argc && a == "--web-root") web_root = argv[++i];
+            else if (i + 1 < argc && a == "--udp-listen") udp_listen = std::stoi(argv[++i]);
+            else if (i + 1 < argc && a == "--log-file") log_file = argv[++i];
+            else if (i + 1 < argc && a == "--config") ++i;
+        }
+    }
+
+    Logger log;
+    if (!log_file.empty() && !log.open(log_file)) {
+        std::cerr << "로그 파일을 열 수 없습니다: " << log_file << "\n";
+        return 1;
+    }
+
+    web_root = find_web_root(web_root);
+    if (web_root.empty()) {
+        log.error("정적 UI (web/index.html) 를 찾지 못했습니다. --web-root 를 지정하세요.");
+        return 1;
+    }
+    if (output_dir.empty()) output_dir = ".";
+    if (!fs::exists(output_dir)) {
+        log.warn("출력 디렉터리가 아직 없습니다: " + output_dir);
+        rs41rx::mkdir_p(output_dir);
+    }
+
+    Store store;
+    store.output_dir = output_dir;
+    store.log = &log;
+
+#ifndef _WIN32
+    std::thread udp_thr;
+    if (udp_listen > 0) {
+        udp_thr = std::thread([&] { udp_listen_loop(udp_listen, store, log); });
+    }
+#endif
+
+    httplib::Server svr;
+    svr.set_keep_alive_max_count(20);
+    svr.set_read_timeout(5, 0);
+    svr.set_write_timeout(10, 0);
+    svr.set_mount_point("/", web_root);
+
+    svr.Get("/api/status", [&](const httplib::Request&, httplib::Response& res) {
+        std::vector<rs41::Telemetry> rows;
+        std::string source = "csv";
+        bool live = false;
+        if (store.has_live()) {
+            rows = store.copy_live();
+            source = "udp";
+            live = true;
+        } else {
+            const auto f = store.newest_file();
+            if (!f.empty()) {
+                if (const auto* c = store.get_csv(f)) rows = c->load.rows;
+            }
+        }
+        res.set_content("{\"ok\":true,\"status\":" + status_from_rows(rows, source, live) + "}",
+                        "application/json; charset=utf-8");
+    });
+
+    svr.Get("/api/flights", [&](const httplib::Request&, httplib::Response& res) {
+        auto list = store.list_flights();
+        std::ostringstream o;
+        o << "{\"ok\":true,\"flights\":[";
+        bool first = true;
+        if (store.has_live()) {
+            auto live = store.copy_live();
+            o << "{\"file\":\"live\",\"serial\":\""
+              << json_escape(live.empty() ? "LIVE" : live.back().serial)
+              << "\",\"date\":\"live\",\"frames\":" << live.size() << "}";
+            first = false;
+        }
+        for (const auto& f : list) {
+            if (!first) o << ",";
+            first = false;
+            o << "{\"file\":\"" << json_escape(f.file) << "\",\"serial\":\""
+              << json_escape(f.serial) << "\",\"date\":\"" << json_escape(f.date)
+              << "\",\"frames\":" << f.frames << ",\"start\":\"" << json_escape(f.start)
+              << "\",\"end\":\"" << json_escape(f.end) << "\"}";
+        }
+        o << "]}";
+        res.set_content(o.str(), "application/json; charset=utf-8");
+    });
+
+    svr.Get("/api/flight", [&](const httplib::Request& req, httplib::Response& res) {
+        std::string file = req.has_param("file") ? req.get_param_value("file") : "";
+        if (file == "live" || (file.empty() && store.has_live())) {
+            auto rows = store.copy_live();
+            res.set_content(flight_payload("live", rows, "udp", true),
+                            "application/json; charset=utf-8");
+            return;
+        }
+        if (file.empty()) file = store.newest_file();
+        const auto* c = file.empty() ? nullptr : store.get_csv(file);
+        if (!c) {
+            res.status = 404;
+            res.set_content("{\"ok\":false,\"error\":\"flight not found\"}",
+                            "application/json; charset=utf-8");
+            return;
+        }
+        res.set_content(flight_payload(file, c->load.rows, "csv", false),
+                        "application/json; charset=utf-8");
+    });
+
+    svr.Get("/api/download", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!req.has_param("file")) {
+            res.status = 400;
+            res.set_content("missing file", "text/plain");
+            return;
+        }
+        const std::string path = store.safe_path(req.get_param_value("file"));
+        if (path.empty()) {
+            res.status = 404;
+            res.set_content("not found", "text/plain");
+            return;
+        }
+        std::ifstream in(path, std::ios::binary);
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        res.set_header("Content-Disposition",
+                       "attachment; filename=\"" + fs::path(path).filename().string() + "\"");
+        res.set_content(ss.str(), "text/csv; charset=utf-8");
+    });
+
+    svr.Get("/api/stream", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_header("Cache-Control", "no-cache");
+        res.set_header("Connection", "keep-alive");
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [&](size_t /*offset*/, httplib::DataSink& sink) {
+                for (int i = 0; i < 600 && sink.is_writable() && !g_stop; ++i) {
+                    const bool refresh = store.take_dirty() || (i % 5 == 0);
+                    std::string ev = std::string("data: {\"refresh\":") +
+                                     (refresh ? "true" : "false") + "}\n\n";
+                    if (!sink.write(ev.data(), ev.size())) return false;
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                }
+                sink.done();
+                return true;
+            });
+    });
+
+    log.info("웹 뷰어 http://" + bind + ":" + std::to_string(port) +
+             "  (UI=" + web_root + ", CSV=" + output_dir + ")");
+    log.info("인증이 없습니다. 신뢰할 수 있는 LAN 에서만 사용하세요.");
+
+    const bool ok = svr.listen(bind.c_str(), port);
+    if (!ok && !g_stop) {
+        log.error("HTTP 서버를 시작하지 못했습니다 (" + bind + ":" + std::to_string(port) + ")");
+        g_stop = true;
+#ifndef _WIN32
+        if (udp_thr.joinable()) udp_thr.join();
+#endif
+        return 1;
+    }
+    g_stop = true;
+    svr.stop();
+#ifndef _WIN32
+    if (udp_thr.joinable()) udp_thr.join();
+#endif
+    return 0;
+}

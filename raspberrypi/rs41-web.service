@@ -1,0 +1,18 @@
+[Unit]
+Description=RS41 radiosonde web viewer
+After=network-online.target rs41-receiver.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rs41
+Group=plugdev
+ExecStart=/usr/local/bin/rs41_web --config /etc/rs41-tools/rs41_receiver.conf --web-root /usr/local/share/rs41-tools/web
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rs41-web
+
+[Install]
+WantedBy=multi-user.target

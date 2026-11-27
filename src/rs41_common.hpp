@@ -37,6 +37,9 @@ inline constexpr const char* CSV_HEADER =
 
 // auto_rx 호환 20열 뒤에 붙이는 선택 열. 분석기는 헤더가 있으면 읽고, 없어도 aux_data 에서 ID 를 추출한다.
 inline constexpr const char* CSV_EXTRA_XDATA_IDS = "xdata_ids";
+// auto_rx 20열 + xdata_ids 뒤에 붙는 EG(0x4C) 변환 열
+inline constexpr const char* CSV_EXTRA_EG =
+    "eg_count,eg_battery_v,eg_internal_temp_c,eg_voltage_v,eg_sensor_temp_c";
 
 struct Telemetry {
     std::string timestamp;
@@ -60,7 +63,16 @@ struct Telemetry {
     std::string burst_timer;  // HH:MM:SS 또는 빈 문자열
     int bt_seconds = -1;
     std::string aux_data;     // auto_rx 호환 원시 헥스(# 구분)
-    std::string xdata_ids;    // 예: 0x01,0x05
+    std::string xdata_ids;    // 예: 0x01,0x4C
+    // EG Radiosonde (XDATA 0x4C). 없으면 has_eg=false.
+    bool has_eg = false;
+    int eg_index = -1;
+    int eg_count = -1;
+    double eg_battery_v = NAN;
+    double eg_internal_temp_c = NAN;
+    double eg_voltage_v = NAN;
+    double eg_sensor_temp_c = NAN;
+    std::string eg_reserved;
 };
 
 inline std::string trim(std::string s) {
@@ -249,6 +261,15 @@ inline std::string telemetry_to_csv_line(const Telemetry& t, bool extra_xdata_id
         << csv_escape(t.aux_data);
     if (extra_xdata_ids) {
         oss << "," << csv_escape(t.xdata_ids);
+        if (t.has_eg) {
+            oss << "," << t.eg_count
+                << "," << fmt_num(t.eg_battery_v, 2)
+                << "," << fmt_num(t.eg_internal_temp_c, 2)
+                << "," << fmt_num(t.eg_voltage_v, 6)
+                << "," << fmt_num(t.eg_sensor_temp_c, 2);
+        } else {
+            oss << ",,,,,";
+        }
     }
     oss << "\n";
     return oss.str();
@@ -259,6 +280,8 @@ inline std::string csv_header_line(bool extra_xdata_ids = true) {
     if (extra_xdata_ids) {
         h += ",";
         h += CSV_EXTRA_XDATA_IDS;
+        h += ",";
+        h += CSV_EXTRA_EG;
     }
     h += "\n";
     return h;

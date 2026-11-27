@@ -9,8 +9,9 @@
 //   - --json 출력의 "aux" 필드가 이 문자열이다. -vx / --aux 는 터미널에 디코드 요약을 인쇄
 //   - rs41mod 가 인식하는 예시 ID: 0x01 ECC 오존존데, 0x05 Vaisala OIF411, 0x08 CFH
 //
-// 이 도구는 원시 헥스와 기기 ID 를 추출/표시/저장한다.
-// 값 변환(부분압, 유량 등) 파서는 아직 없다(TBD). 아래 XdataDecoder 를 구현해 등록하면 된다.
+// 기본으로 원시 헥스와 기기 ID 를 추출한다.
+// 기기 0x4C (EG Radiosonde, 문자열 4C01...) 는 내장 EgXdataDecoder 로 값을 변환한다.
+// 다른 ID 는 XdataDecoder 를 구현해 등록하면 된다.
 
 #include "rs41_common.hpp"
 
@@ -18,7 +19,10 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <iomanip>
 #include <sstream>
+#include <cstdio>
+#include <cctype>
 #include <string>
 #include <vector>
 
@@ -47,6 +51,8 @@ inline const char* instrument_name_for_id(uint8_t id) {
             return "Vaisala OIF411";
         case 0x08:
             return "CFH (Cryogenic Frost Point Hygrometer)";
+        case 0x4C:
+            return "EG Radiosonde";
         default:
             return "unknown";
     }
@@ -225,13 +231,151 @@ inline std::string format_xdata_live(const std::vector<XdataBlock>& blocks) {
     return oss.str();
 }
 
+
+// -------------------- EG Radiosonde (instrument ID 0x4C, daisy-chain 예: 4C01) --------------------
+// phy_uart_parser.c send_EG_Data() / 사용자 제공 참조표 samples/eg_xdata_4C01_reference.csv
+// 입력: "xdata=4C01" + 본문 20헥스 또는 접두사 없는 "4C01...". 대소문자 무시.
+// 본문 20자: d_cnt(1) + battery(3) + internal_temp(4) + raw_adc(6) + sensor_temp(4) + reserved(2)
+//   count          = 헥스 1자리
+//   battery_V      = uint12 / 100
+//   internal_temp_C= int16 signed / 100
+//   voltage_V      = int24 signed * 2.5 / 2^23   (센서 전압, raw_adc)
+//   sensor_temp_C  = int16 signed / 100  (센서 보드 온도. 습도가 아님)
+//   reserved       = 원시 헥스 2자리
+
+struct EgXdata {
+    bool ok = false;
+    int daisy_index = 0;
+    int count = 0;
+    double battery_v = NAN;
+    double internal_temp_c = NAN;
+    double voltage_v = NAN;
+    double sensor_temp_c = NAN;
+    std::string reserved;
+    std::string hex;  // 정규화된 헥스 (접두사 없음, 대문자)
+};
+
+inline std::string normalize_xdata_token(std::string s) {
+    s = trim(s);
+    const std::string low = to_lower(s);
+    if (low.size() >= 6 && low.compare(0, 6, "xdata=") == 0) {
+        s = s.substr(6);
+    }
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        if (std::isspace(c)) continue;
+        if (c >= 'a' && c <= 'f') out.push_back(static_cast<char>(c - 'a' + 'A'));
+        else out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+inline int sign_extend(int value, int bits) {
+    const int sign = 1 << (bits - 1);
+    if (value & sign) value -= (1 << bits);
+    return value;
+}
+
+inline std::optional<int> hex_uint(const std::string& s, size_t pos, size_t nibbles) {
+    if (pos + nibbles > s.size()) return std::nullopt;
+    int v = 0;
+    for (size_t i = 0; i < nibbles; ++i) {
+        const int n = hex_nibble(s[pos + i]);
+        if (n < 0) return std::nullopt;
+        v = (v << 4) | n;
+    }
+    return v;
+}
+
+// 한 블록(또는 xdata=... 한 줄)을 EG 값으로 해석. 0x4C 가 아니면 ok=false.
+inline EgXdata parse_eg_xdata(const std::string& raw) {
+    EgXdata e;
+    const std::string hex = normalize_xdata_token(raw);
+    e.hex = hex;
+    if (hex.size() < 24) return e;  // 4C + idx(2) + 20
+    const auto id = parse_instrument_id(hex);
+    if (!id || *id != 0x4C) return e;
+    auto idx = hex_uint(hex, 2, 2);
+    auto cnt = hex_uint(hex, 4, 1);
+    auto batt = hex_uint(hex, 5, 3);
+    auto tint = hex_uint(hex, 8, 4);
+    auto adc = hex_uint(hex, 12, 6);
+    auto st = hex_uint(hex, 18, 4);
+    if (!idx || !cnt || !batt || !tint || !adc || !st) return e;
+    if (hex.size() < 24) return e;
+    e.daisy_index = *idx;
+    e.count = *cnt;
+    e.battery_v = static_cast<double>(*batt) / 100.0;
+    e.internal_temp_c = static_cast<double>(sign_extend(*tint, 16)) / 100.0;
+    const int32_t adc_s = sign_extend(*adc, 24);
+    e.voltage_v = static_cast<double>(adc_s) * 2.5 / 8388608.0;  // 2^23
+    e.sensor_temp_c = static_cast<double>(sign_extend(*st, 16)) / 100.0;
+    e.reserved = (hex.size() >= 24) ? hex.substr(22, 2) : "";
+    e.ok = true;
+    return e;
+}
+
+inline std::string format_eg_decoded(const EgXdata& e) {
+    if (!e.ok) return {};
+    std::ostringstream oss;
+    oss << std::fixed
+        << "idx=" << std::setfill('0') << std::setw(2) << std::hex << std::uppercase << e.daisy_index
+        << std::dec << std::setfill(' ')
+        << " cnt=" << e.count
+        << " batt=" << std::setprecision(2) << e.battery_v << "V"
+        << " Tint=" << std::setprecision(2) << e.internal_temp_c << "C"
+        << " V=" << std::setprecision(6) << e.voltage_v
+        << " Ts=" << std::setprecision(2) << e.sensor_temp_c << "C"
+        << " reserved=" << e.reserved;
+    return oss.str();
+}
+
+class EgXdataDecoder : public XdataDecoder {
+public:
+    uint8_t instrument_id() const override { return 0x4C; }
+    const char* name() const override { return "EG Radiosonde"; }
+    std::string decode(const std::string& hex_block) const override {
+        const EgXdata e = parse_eg_xdata(hex_block);
+        if (!e.ok) return {};
+        return format_eg_decoded(e);
+    }
+};
+
+inline bool register_builtin_xdata_decoders() {
+    // 같은 프로세에서 한 번만 등록 (헤더가 여러 번역 단위에 포함되어도 inline 변수로 한 번)
+    register_xdata_decoder(std::make_unique<EgXdataDecoder>());
+    return true;
+}
+
+inline const bool kBuiltinXdataDecoders = register_builtin_xdata_decoders();
+
+inline void apply_eg_fields(Telemetry& t, const EgXdata& e) {
+    if (!e.ok) return;
+    t.has_eg = true;
+    t.eg_index = e.daisy_index;
+    t.eg_count = e.count;
+    t.eg_battery_v = e.battery_v;
+    t.eg_internal_temp_c = e.internal_temp_c;
+    t.eg_voltage_v = e.voltage_v;
+    t.eg_sensor_temp_c = e.sensor_temp_c;
+    t.eg_reserved = e.reserved;
+}
+
 inline void fill_xdata_fields(Telemetry& t) {
     const auto blocks = parse_xdata(t.aux_data);
     t.xdata_ids = xdata_ids_column(blocks);
+    // 여러 블록이면 마지막 EG(0x4C) 값을 채운다.
+    t.has_eg = false;
+    for (const auto& b : blocks) {
+        if (b.has_id && b.id == 0x4C) apply_eg_fields(t, parse_eg_xdata(b.hex));
+    }
+    // aux 가 비어 있고 원본 문자열이 다른 필드에 온 경우는 호출 측에서 parse_eg_xdata 를 쓴다.
 }
 
 // ---------------------------------------------------------------------------
-// 변환기 추가 방법 (값은 아직 TBD):
+// 변환기 추가 방법:
+// 0x4C EG 는 위에 EgXdataDecoder 로 이미 등록되어 있다. 다른 기기도 같은 방식으로 추가한다.
 //
 // 1) 새 클래스에서 XdataDecoder 를 상속한다.
 // 2) instrument_id() / name() / decode() 를 구현한다.

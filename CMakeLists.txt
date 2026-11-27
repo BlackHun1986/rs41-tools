@@ -13,20 +13,43 @@ else()
   add_compile_definitions(_USE_MATH_DEFINES)
 endif()
 
-add_executable(rs41_analyzer
-  src/rs41_analyzer.cpp
-)
-target_include_directories(rs41_analyzer PRIVATE src)
+set(RS41_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
-add_executable(rs41_receiver
-  src/rs41_receiver.cpp
-)
-target_include_directories(rs41_receiver PRIVATE src)
+function(rs41_link_fs tgt)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
+    target_link_libraries(${tgt} PRIVATE stdc++fs)
+  endif()
+endfunction()
 
-# libstdc++fs 는 GCC 8 이하에서만 필요할 수 있다.
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 9)
-  target_link_libraries(rs41_analyzer PRIVATE stdc++fs)
-  target_link_libraries(rs41_receiver PRIVATE stdc++fs)
+add_executable(rs41_analyzer src/rs41_analyzer.cpp)
+target_include_directories(rs41_analyzer PRIVATE ${RS41_INCLUDE})
+rs41_link_fs(rs41_analyzer)
+
+add_executable(rs41_receiver src/rs41_receiver.cpp)
+target_include_directories(rs41_receiver PRIVATE ${RS41_INCLUDE})
+rs41_link_fs(rs41_receiver)
+
+if(UNIX)
+  add_executable(rs41_receiver_pi src/rs41_receiver_pi.cpp)
+  target_include_directories(rs41_receiver_pi PRIVATE ${RS41_INCLUDE})
+  rs41_link_fs(rs41_receiver_pi)
 endif()
 
-install(TARGETS rs41_analyzer rs41_receiver RUNTIME DESTINATION bin)
+add_executable(rs41_web src/rs41_web.cpp)
+target_include_directories(rs41_web PRIVATE ${RS41_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
+rs41_link_fs(rs41_web)
+if(UNIX)
+  find_package(Threads REQUIRED)
+  target_link_libraries(rs41_web PRIVATE Threads::Threads)
+endif()
+
+add_executable(test_eg_xdata tests/test_eg_xdata.cpp)
+target_include_directories(test_eg_xdata PRIVATE ${RS41_INCLUDE})
+
+set(RS41_INSTALL_TARGETS rs41_analyzer rs41_receiver rs41_web)
+if(UNIX)
+  list(APPEND RS41_INSTALL_TARGETS rs41_receiver_pi)
+endif()
+install(TARGETS ${RS41_INSTALL_TARGETS} RUNTIME DESTINATION bin)
+install(DIRECTORY web/ DESTINATION share/rs41-tools/web)
+install(DIRECTORY samples/ DESTINATION share/rs41-tools/samples)

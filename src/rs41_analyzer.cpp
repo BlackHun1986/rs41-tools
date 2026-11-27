@@ -56,8 +56,9 @@ void print_usage(const char* argv0) {
         << "  --show               터미널에 ASCII 그래프를 함께 출력\n"
         << "  --no-split           버스트 이후 하강 구간을 색으로 나누지 않음\n"
         << "  --gnuplot            gnuplot 이 있으면 PNG/SVG 도 생성\n"
-        << "  --xdata [FILE]       프레임별 XDATA 덤프 (생략 시 <입력>_xdata.csv)\n"
-        << "  --no-extra-cols      정리된 CSV 저장 시 xdata_ids 열을 넣지 않음\n"
+        << "  --xdata [FILE]       프레임별 XDATA 덤프 (EG 변환 열 포함, 생략 시 <입력>_xdata.csv)\n"
+        << "  --no-eg-plot         EG(0x4C) 센서온도·전압 대 고도 SVG 를 만들지 않음\n"
+        << "  --no-extra-cols      정리된 CSV 저장 시 xdata_ids/EG 열을 넣지 않음\n"
         << "  --export-csv FILE    정규화한 auto_rx 형식 CSV 로 저장\n"
         << "  -h, --help           이 도움말\n"
         << "\n"
@@ -66,7 +67,8 @@ void print_usage(const char* argv0) {
         << "  - 일반 CSV (열 이름: alt/altitude/height/gpsalt, temp/temperature/t,\n"
         << "    humidity/rh/hum, pressure, time/timestamp 등)\n"
         << "  결측/센티널(-273, -1, -99 등)은 무시하고, 시간이 있으면 시간순 정렬합니다.\n"
-        << "  XDATA(aux_data) 가 있으면 요약과 --xdata 덤프에 포함합니다.\n";
+        << "  XDATA(aux_data) 가 있으면 요약과 --xdata 덤프에 포함합니다.\n"
+        << "  기기 0x4C (EG, 4C01...) 는 내장 변환기로 배터리·온도·전압을 해석합니다.\n";
 }
 
 std::string normalize_col(std::string name) {
@@ -132,6 +134,11 @@ int map_column_name(const std::string& raw) {
         return 19;
     if (n == "xdata_ids" || n == "xdata_id" || n == "xdata_instrument")
         return 20;
+    if (n == "eg_count" || n == "egcount") return 21;
+    if (n == "eg_battery_v" || n == "eg_battery") return 22;
+    if (n == "eg_internal_temp_c" || n == "eg_internal_temp") return 23;
+    if (n == "eg_voltage_v" || n == "eg_voltage") return 24;
+    if (n == "eg_sensor_temp_c" || n == "eg_sensor_temp") return 25;
     return -1;
 }
 
@@ -163,6 +170,11 @@ void assign_field(Telemetry& t, int field, const std::string& raw) {
             t.aux_data = (s == "-1" || s == "-" ? "" : s);
             break;
         case 20: t.xdata_ids = s; break;
+        case 21: if (auto v = as_i()) { t.eg_count = *v; t.has_eg = true; } break;
+        case 22: if (auto v = as_d()) { t.eg_battery_v = *v; t.has_eg = true; } break;
+        case 23: if (auto v = as_d()) { t.eg_internal_temp_c = *v; t.has_eg = true; } break;
+        case 24: if (auto v = as_d()) { t.eg_voltage_v = *v; t.has_eg = true; } break;
+        case 25: if (auto v = as_d()) { t.eg_sensor_temp_c = *v; t.has_eg = true; } break;
         default: break;
     }
 }
@@ -272,7 +284,7 @@ LoadResult load_csv(const std::string& path) {
             continue;
         }
         rs41::apply_sentinel_fields(t);
-        if (t.xdata_ids.empty() && !t.aux_data.empty()) {
+        if (!t.aux_data.empty()) {
             rs41::fill_xdata_fields(t);
         }
         if (!rs41::valid_alt(t.alt) && !rs41::valid_temp(t.temp) && t.timestamp.empty() &&
@@ -480,7 +492,28 @@ void print_summary(const std::vector<Telemetry>& rows, const std::string& path,
             std::cout << "  " << s << "\n";
         }
     }
-    std::cout << "참고: XDATA 값 변환 파서는 아직 없습니다(TBD). 원시 헥스와 기기 ID 만 표시합니다.\n";
+    int n_eg = 0;
+    double bmin=NAN,bmax=NAN, tmin=NAN,tmax=NAN, vmin=NAN,vmax=NAN, smin=NAN,smax=NAN;
+    auto acc = [](double v, double& lo, double& hi) {
+        if (!std::isfinite(v)) return;
+        lo = std::isfinite(lo) ? std::min(lo, v) : v;
+        hi = std::isfinite(hi) ? std::max(hi, v) : v;
+    };
+    for (const auto& r : rows) {
+        if (!r.has_eg) continue;
+        ++n_eg;
+        acc(r.eg_battery_v, bmin, bmax);
+        acc(r.eg_internal_temp_c, tmin, tmax);
+        acc(r.eg_voltage_v, vmin, vmax);
+        acc(r.eg_sensor_temp_c, smin, smax);
+    }
+    std::cout << "EG (0x4C) 프레임 수: " << n_eg << "\n";
+    if (n_eg > 0) {
+        std::cout << "  배터리(V): " << rs41::fmt_num(bmin, 2) << " ~ " << rs41::fmt_num(bmax, 2) << "\n";
+        std::cout << "  내부온도(°C): " << rs41::fmt_num(tmin, 2) << " ~ " << rs41::fmt_num(tmax, 2) << "\n";
+        std::cout << "  전압(V): " << rs41::fmt_num(vmin, 6) << " ~ " << rs41::fmt_num(vmax, 6) << "\n";
+        std::cout << "  센서온도(°C): " << rs41::fmt_num(smin, 2) << " ~ " << rs41::fmt_num(smax, 2) << "\n";
+    }
     std::cout << "========================================\n";
 }
 
@@ -836,6 +869,59 @@ void write_gnuplot_dat(const std::string& path, const std::vector<Telemetry>& ro
     }
 }
 
+
+bool write_eg_svg(const std::string& path, const std::vector<Telemetry>& rows) {
+    Series v_up, v_dn, t_up, t_dn;
+    const size_t ib = burst_index(rows);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        if (!r.has_eg || !rs41::valid_alt(r.alt)) continue;
+        const bool up = i <= ib;
+        Series& vs = up ? v_up : v_dn;
+        Series& ts = up ? t_up : t_dn;
+        if (std::isfinite(r.eg_voltage_v)) { vs.x.push_back(r.eg_voltage_v); vs.y.push_back(r.alt); }
+        if (std::isfinite(r.eg_sensor_temp_c)) { ts.x.push_back(r.eg_sensor_temp_c); ts.y.push_back(r.alt); }
+    }
+    if (v_up.x.empty() && v_dn.x.empty() && t_up.x.empty() && t_dn.x.empty()) return false;
+
+    double ymin = 1e99, ymax = -1e99;
+    auto accy = [&](const Series& s) {
+        for (double y : s.y) { ymin = std::min(ymin, y); ymax = std::max(ymax, y); }
+    };
+    accy(v_up); accy(v_dn); accy(t_up); accy(t_dn);
+    if (ymin > ymax) { ymin = 0; ymax = 1000; }
+    const double raw_ymin = ymin;
+    nice_range(ymin, ymax, 0.04);
+    if (raw_ymin >= 0.0 && ymin < 0.0) ymin = 0.0;
+
+    const double W = 1200, H = 640, margin = 20, gap = 16;
+    const double pw = (W - margin * 2 - gap) / 2.0;
+    const double ph = H - margin * 2 - 36;
+    std::ostringstream svg;
+    svg << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
+    svg << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" << W << "\" height=\"" << H
+        << "\" viewBox=\"0 0 " << W << " " << H << "\">\n";
+    svg << "<rect width=\"100%\" height=\"100%\" fill=\"#f7f7f4\"/>\n";
+    const std::string serial = first_nonempty_serial(rows);
+    std::string head = "EG XDATA (0x4C)  —  sensor temp & voltage vs altitude";
+    if (serial != "-") head += "  —  " + serial;
+    const char* font =
+        "'Malgun Gothic','맑은 고딕','Noto Sans CJK KR','Noto Sans KR',"
+        "'Apple SD Gothic Neo','Segoe UI',sans-serif";
+    svg << "<text x=\"" << (W / 2) << "\" y=\"24\" text-anchor=\"middle\" font-size=\"18\" "
+        << "font-weight=\"700\" font-family=\"" << font << "\" fill=\"#111\">" << xml_escape(head)
+        << "</text>\n";
+    write_panel(svg, margin, 40, pw, ph, "Altitude vs Sensor Temp / 고도-센서온도",
+                "Sensor temp (°C) / 센서 보드 온도", "Altitude (m) / 고도", t_up, t_dn, true, ymin, ymax);
+    write_panel(svg, margin + pw + gap, 40, pw, ph, "Altitude vs Voltage / 고도-전압",
+                "Voltage (V) / 센서 전압", "Altitude (m) / 고도", v_up, v_dn, true, ymin, ymax);
+    svg << "</svg>\n";
+    std::ofstream out(path);
+    if (!out) return false;
+    out << svg.str();
+    return true;
+}
+
 bool write_xdata_dump(const std::string& path, const std::vector<Telemetry>& rows) {
     std::ostream* os = &std::cout;
     std::ofstream file;
@@ -845,7 +931,8 @@ bool write_xdata_dump(const std::string& path, const std::vector<Telemetry>& row
         if (!file) return false;
         os = &file;
     }
-    *os << "timestamp,frame,alt,instrument_id,instrument_name,raw_hex,decoded\n";
+    *os << "timestamp,frame,alt,instrument_id,instrument_name,raw_hex,decoded,"
+           "eg_count,eg_battery_v,eg_internal_temp_c,eg_voltage_v,eg_sensor_temp_c,eg_reserved\n";
     int n = 0;
     for (const auto& r : rows) {
         auto blocks = rs41::parse_xdata(r.aux_data);
@@ -856,7 +943,23 @@ bool write_xdata_dump(const std::string& path, const std::vector<Telemetry>& row
                 << (b.has_id ? rs41::format_id_hex(b.id) : "") << ","
                 << rs41::csv_escape(b.instrument_name) << ","
                 << rs41::csv_escape(b.hex) << ","
-                << rs41::csv_escape(b.decoded) << "\n";
+                << rs41::csv_escape(b.decoded);
+            if (b.has_id && b.id == 0x4C) {
+                const auto e = rs41::parse_eg_xdata(b.hex);
+                if (e.ok) {
+                    *os << "," << e.count
+                        << "," << rs41::fmt_num(e.battery_v, 2)
+                        << "," << rs41::fmt_num(e.internal_temp_c, 2)
+                        << "," << rs41::fmt_num(e.voltage_v, 6)
+                        << "," << rs41::fmt_num(e.sensor_temp_c, 2)
+                        << "," << rs41::csv_escape(e.reserved);
+                } else {
+                    *os << ",,,,,,";
+                }
+            } else {
+                *os << ",,,,,,";
+            }
+            *os << "\n";
             ++n;
         }
     }
@@ -873,7 +976,7 @@ int main(int argc, char** argv) {
 
     std::string input, out_svg, xdata_path, export_csv;
     bool show = false, split = true, use_gnuplot = false, extra_cols = true;
-    bool xdata_requested = false;
+    bool xdata_requested = false, eg_plot = true;
     bool xdata_path_set = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -902,6 +1005,8 @@ int main(int argc, char** argv) {
                 xdata_path = argv[++i];
                 xdata_path_set = true;
             }
+        } else if (a == "--no-eg-plot") {
+            eg_plot = false;
         } else if (a == "--no-extra-cols") {
             extra_cols = false;
         } else if (a == "--export-csv") {
@@ -942,6 +1047,21 @@ int main(int argc, char** argv) {
         std::cout << "그래프 저장: " << out_svg << "\n";
     } else {
         std::cerr << "SVG 를 저장하지 못했습니다: " << out_svg << "\n";
+    }
+    if (eg_plot) {
+        bool any_eg = false;
+        for (const auto& r : loaded.rows) {
+            if (r.has_eg) { any_eg = true; break; }
+        }
+        if (any_eg) {
+            std::string eg_path = out_svg;
+            const auto dot = eg_path.find_last_of('.');
+            if (dot != std::string::npos) eg_path = eg_path.substr(0, dot);
+            eg_path += "_eg.svg";
+            if (write_eg_svg(eg_path, loaded.rows)) {
+                std::cout << "EG 그래프 저장: " << eg_path << "\n";
+            }
+        }
     }
 
     if (show) {

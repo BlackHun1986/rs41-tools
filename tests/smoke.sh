@@ -132,6 +132,126 @@ else
   cp -f "${TMP}/autorx_summary.txt" "${ROOT}/output/sample_summary.txt"
 fi
 
+
+echo "== EG XDATA 단위 시험 =="
+if [[ -x "${BUILD}/test_eg_xdata" ]]; then
+  if "${BUILD}/test_eg_xdata" "${ROOT}/samples/eg_xdata_4C01_reference.csv" > "${TMP}/eg_unit.txt"; then
+    check "EG 16행 참조표 단위 시험" 1
+  else
+    check "EG 16행 참조표 단위 시험" 0
+    cat "${TMP}/eg_unit.txt" || true
+  fi
+else
+  echo "  (test_eg_xdata 없음)"
+  fail=$((fail + 1))
+fi
+
+echo "== 분석기: EG 합성 비행 =="
+"${ANALYZER}" "${ROOT}/samples/sample_eg_flight.csv" \
+  -o "${TMP}/eg_profile.svg" --xdata "${TMP}/eg_xdata.csv" \
+  > "${TMP}/eg_summary.txt"
+grep -q "EGDEMO01" "${TMP}/eg_summary.txt" && a=1 || a=0
+check "EG 비행 일련번호" "${a}"
+grep -q "0x4C" "${TMP}/eg_summary.txt" && a=1 || a=0
+check "EG ID 0x4C 요약" "${a}"
+grep -q "센서온도" "${TMP}/eg_summary.txt" && a=1 || a=0
+check "EG 센서온도 범위" "${a}"
+grep -q "eg_voltage_v" "${TMP}/eg_xdata.csv" && grep -q "\-0.608" "${TMP}/eg_xdata.csv" && a=1 || a=0
+check "EG 덤프 전압 열" "${a}"
+[[ -s "${TMP}/eg_profile_eg.svg" ]] && grep -q "<svg" "${TMP}/eg_profile_eg.svg" && a=1 || a=0
+check "EG 고도-전압/온도 SVG" "${a}"
+
+echo "== 파이 수신기 =="
+if [[ -x "${BUILD}/rs41_receiver_pi" ]]; then
+  PI="${BUILD}/rs41_receiver_pi"
+  "${PI}" --help >/dev/null 2>&1 && a=1 || a=0
+  check "rs41_receiver_pi --help" "${a}"
+  mkdir -p "${TMP}/pi_out"
+  cat > "${TMP}/pi.conf" << CONF
+iq=1
+output_dir=${TMP}/pi_out
+csv_rotate=daily
+udp_host=
+CONF
+  "${PI}" --config "${TMP}/pi.conf" --json-file "${ROOT}/samples/sample_rs41mod.jsonl" \
+    --output-dir "${TMP}/pi_out" > "${TMP}/pi_live.txt" 2>"${TMP}/pi_log.txt" || true
+  ls "${TMP}/pi_out"/*.csv >/dev/null 2>&1 && a=1 || a=0
+  check "파이 수신기 JSON→일별 CSV" "${a}"
+  grep -q "XDATA" "${TMP}/pi_live.txt" && a=1 || a=0
+  check "파이 수신기 실시간 XDATA" "${a}"
+  if "${PI}" --scan 399.0,403.5 --dry-run >"${TMP}/pi_scan_bad.txt" 2>&1; then
+    check "잘못된 스캔 주파수 거부" 0
+  else
+    check "잘못된 스캔 주파수 거부" 1
+  fi
+  "${PI}" --scan 403.0,403.5,404.0 --iq --dry-run >"${TMP}/pi_scan.txt" 2>&1 || true
+  grep -c "403.0" "${TMP}/pi_scan.txt" >/dev/null && grep -q "IQ" "${TMP}/pi_scan.txt" && a=1 || a=0
+  check "스캔 dry-run IQ 파이프라인" "${a}"
+else
+  echo "  (rs41_receiver_pi 없음 — Windows 빌드일 수 있음)"
+fi
+
+echo "== 웹 뷰어 =="
+if [[ -x "${BUILD}/rs41_web" ]]; then
+  WEB_DIR="${TMP}/webcsv"
+  mkdir -p "${WEB_DIR}"
+  cp -f "${ROOT}/samples/sample_autorx.csv" "${WEB_DIR}/SYNTH001_20260315.csv"
+  cp -f "${ROOT}/samples/sample_eg_flight.csv" "${WEB_DIR}/EGDEMO01_20260315.csv"
+  WEB_PORT=18080
+  "${BUILD}/rs41_web" --output-dir "${WEB_DIR}" --port "${WEB_PORT}" --bind 127.0.0.1 \
+    --web-root "${ROOT}/web" --udp-listen 0 --log-file "${TMP}/web.log" \
+    >"${TMP}/web_stdout.txt" 2>"${TMP}/web_stderr.txt" &
+  WEB_PID=$!
+  # wait for listen
+  ok_listen=0
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if curl -fsS "http://127.0.0.1:${WEB_PORT}/" >/tmp/rs41_web_index.html 2>/dev/null; then
+      ok_listen=1
+      break
+    fi
+    sleep 0.3
+  done
+  check "웹 서버 시작" "${ok_listen}"
+  if [[ "${ok_listen}" -eq 1 ]]; then
+    curl -fsS "http://127.0.0.1:${WEB_PORT}/" | grep -q "RS41" && a=1 || a=0
+    check "GET / 페이지" "${a}"
+    curl -fsS "http://127.0.0.1:${WEB_PORT}/api/flights" -o "${TMP}/api_flights.json"
+    grep -q "EGDEMO01" "${TMP}/api_flights.json" && grep -q "SYNTH001" "${TMP}/api_flights.json" && a=1 || a=0
+    check "GET /api/flights" "${a}"
+    curl -fsS "http://127.0.0.1:${WEB_PORT}/api/status" -o "${TMP}/api_status.json"
+    grep -q "serial" "${TMP}/api_status.json" && a=1 || a=0
+    check "GET /api/status" "${a}"
+    curl -fsS "http://127.0.0.1:${WEB_PORT}/api/flight?file=EGDEMO01_20260315.csv" -o "${TMP}/api_flight.json"
+    grep -q "0x4C" "${TMP}/api_flight.json" && grep -q "batt=" "${TMP}/api_flight.json" && a=1 || a=0
+    check "GET /api/flight EG 변환" "${a}"
+    curl -fsS "http://127.0.0.1:${WEB_PORT}/api/download?file=EGDEMO01_20260315.csv" -o "${TMP}/dl.csv"
+    grep -q "EGDEMO01" "${TMP}/dl.csv" && a=1 || a=0
+    check "GET /api/download" "${a}"
+    mkdir -p "${ROOT}/output"
+    if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1; then
+      CHROME="$(command -v google-chrome-stable || command -v google-chrome)"
+      mkdir -p "${ROOT}/output"
+      CHROME="${CHROME}" timeout --kill-after=5s 40s python3 "${ROOT}/tests/cdp_screenshot.py" \
+        --chrome "${CHROME}" --wait-ms 2000 \
+        -o "${ROOT}/output/web_viewer.png" \
+        "http://127.0.0.1:${WEB_PORT}/?static=1&file=EGDEMO01_20260315.csv" \
+        >/dev/null 2>&1 || true
+      rm -rf "${ROOT}/output/web_viewer.png.chrome-profile"
+      [[ -s "${ROOT}/output/web_viewer.png" ]] && a=1 || a=0
+      check "웹 뷰어 스크린샷" "${a}"
+    else
+      echo "  (chrome 없음, 스크린샷 생략)"
+    fi
+  fi
+  kill "${WEB_PID}" 2>/dev/null || true
+  sleep 0.3
+  kill -9 "${WEB_PID}" 2>/dev/null || true
+  wait "${WEB_PID}" 2>/dev/null || true
+else
+  echo "  (rs41_web 없음)"
+  fail=$((fail + 1))
+fi
+
 echo
 if [[ "${fail}" -eq 0 ]]; then
   echo "모든 스모크 테스트 통과."

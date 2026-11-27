@@ -1,0 +1,35 @@
+# /etc/rs41-tools/rs41_receiver.conf
+# 키=값. 빈 줄과 # 주석은 무시합니다. CLI 옵션이 이 파일보다 우선합니다.
+
+# 수신 주파수 (400–406 MHz). 스캔을 쓰면 freq 는 시작값 또는 생략 가능.
+freq=403.5
+# scan=403.0,403.5,404.0
+# scan_dwell_s=20
+# lock_timeout_s=45
+
+ppm=0
+gain=-1
+device=0
+
+# 기본은 IQ (sox 불필요, Pi 에 적합)
+iq=1
+decoder=/usr/local/bin/rs41mod
+rtl_fm=rtl_fm
+
+output_dir=/var/log/rs41-tools
+csv_rotate=daily
+log_file=/var/log/rs41-tools/receiver.log
+
+# 로컬 웹 뷰어가 받을 수 있게 기본은 127.0.0.1:50000 (auto_rx JSON UDP)
+udp_host=127.0.0.1
+udp_port=50000
+udp_format=json
+
+# 선택: BCM 핀 번호. pinctrl / raspi-gpio / gpioset / sysfs 가 있으면 사용
+# gpio_led=17
+
+# 웹 뷰어(rs41_web)도 이 파일을 읽습니다.
+web_port=8080
+web_bind=0.0.0.0
+web_root=/usr/local/share/rs41-tools/web
+udp_listen_port=50000

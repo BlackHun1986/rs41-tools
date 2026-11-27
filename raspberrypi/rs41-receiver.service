@@ -1,0 +1,20 @@
+[Unit]
+Description=RS41 radiosonde receiver (rtl_fm + rs41mod)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rs41
+Group=plugdev
+ExecStart=/usr/local/bin/rs41_receiver_pi --config /etc/rs41-tools/rs41_receiver.conf
+Restart=always
+RestartSec=5
+Nice=5
+# 표준 출력은 저널과 (설정 시) log_file 로
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=rs41-receiver
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,463 @@
+// rs41_receiver_pi.cpp
+// Raspberry Pi 용 RS41 수신 데몬 (C++17).
+// 기본은 IQ 파이프라인(rtl_fm -M raw -F9 -s 48k, sox 불필요)으로 CPU 부하를 낮춘다.
+// systemd 포그라운드 실행, 설정 파일, 일별 CSV 순환, 주파수 스캔, UDP, GPIO LED, XDATA 지원.
+//
+// 사용 예:
+//   rs41_receiver_pi --config /etc/rs41-tools/rs41_receiver.conf
+//   rs41_receiver_pi --freq 403.5 --output-dir /var/log/rs41-tools
+//   rs41_receiver_pi --json-file samples/sample_rs41mod.jsonl --output-dir /tmp/rs41
+
+#include "rs41_rx_runtime.hpp"
+
+#include <chrono>
+#include <iostream>
+
+using rs41rx::Options;
+using rs41rx::Logger;
+using rs41rx::RotatingCsv;
+using rs41rx::UdpSender;
+using rs41rx::GpioLed;
+using rs41rx::ProcPipe;
+using rs41rx::FrameHandlers;
+using rs41rx::g_stop;
+
+static void print_usage(const char* argv0) {
+    std::cout
+        << "사용법: " << argv0 << " [옵션]\n"
+        << "\n"
+        << "Raspberry Pi 에서 Vaisala RS41 (400–406 MHz) 을 수신하는 데몬입니다.\n"
+        << "기본 파이프라인은 sox 없는 IQ 모드입니다 (rtl_fm -M raw -F9 -s 48k | rs41mod --IQ).\n"
+        << "XDATA 는 데스크톱 수신기와 동일한 파서/레지스트리를 사용합니다.\n"
+        << "\n"
+        << "옵션:\n"
+        << "  --config FILE        키=값 설정 파일 (CLI 가 설정보다 우선)\n"
+        << "  --freq FREQ          수신 주파수 400–406 MHz\n"
+        << "  --scan LIST          쉼표로 구분한 주파수 목록. 예: 403.0,403.5,404.0\n"
+        << "  --scan-dwell N       스캔 시 주파수당 대기 초 (기본 20)\n"
+        << "  --lock-timeout N     잠금 후 프레임이 없으면 스캔 재개 (초, 기본 45)\n"
+        << "  --ppm N              RTL-SDR ppm 보정\n"
+        << "  --gain G             이득 dB, -1 이면 AGC\n"
+        << "  --device N           장치 번호/시리얼\n"
+        << "  --decoder PATH       rs41mod 경로\n"
+        << "  --rtl-fm PATH        rtl_fm 경로\n"
+        << "  --iq / --no-sox      IQ 모드 (기본)\n"
+        << "  --use-sox            auto_rx 스타일 FM+sox 파이프라인\n"
+        << "  --output-dir DIR     CSV 출력 디렉터리 (일별 순환: SERIAL_YYYYMMDD.csv)\n"
+        << "  --csv FILE           고정 CSV 경로 (순환 없이 이 파일만 사용하려면 함께 --csv-rotate none)\n"
+        << "  --csv-rotate daily|none\n"
+        << "  --udp-host HOST      디코딩된 프레임을 UDP 로 전송 (기본 포트 50000, json)\n"
+        << "  --udp-port PORT\n"
+        << "  --udp-format json|csv\n"
+        << "  --gpio-led PIN       BCM 핀 번호. pinctrl/raspi-gpio/gpioset/sysfs 가 있으면 사용\n"
+        << "  --log-file FILE      파일 로그 (stderr 에도 출력)\n"
+        << "  --json-file FILE     rs41mod JSON 줄 파일 파싱 (시험용, SDR 불필요)\n"
+        << "  --file WAV           녹음 WAV 디코딩\n"
+        << "  --jsnsubfrm          rs41mod --jsnsubfrm1\n"
+        << "  --invert             rs41mod -i\n"
+        << "  --daemon             systemd 가 아닐 때 백그라운드로 전환 (Type=simple 에서는 불필요)\n"
+        << "  --dry-run            파이프라인만 출력\n"
+        << "  -h, --help\n"
+        << "\n"
+        << "종료: SIGINT/SIGTERM (systemctl stop, Ctrl+C) 이 자식 프로세스를 정리합니다.\n";
+}
+
+static const char* install_hints() {
+    return "도구 설치는 raspberrypi/install.sh 를 사용하거나 README 의 라즈베리파이 절을 참고하세요.\n";
+}
+
+static int process_offline(Options& opt, FrameHandlers& h, Logger& log) {
+    if (!opt.json_file.empty()) {
+        std::ifstream in(opt.json_file);
+        if (!in) {
+            log.error("JSON 파일을 열 수 없습니다: " + opt.json_file);
+            return 1;
+        }
+        std::string line;
+        while (!g_stop && std::getline(in, line)) {
+            rs41rx::handle_decoder_line(line, h);
+        }
+        log.info("수신 종료. 디코딩된 프레임: " + std::to_string(h.decoded));
+        return h.decoded > 0 ? 0 : 1;
+    }
+    return 2;
+}
+
+static int run_pipeline_session(Options& opt, FrameHandlers& h, Logger& log, GpioLed& led,
+                                bool scanning, int dwell_s, int lock_timeout_s) {
+    const bool have_sox = rs41rx::file_on_path(opt.sox) || rs41rx::exists_file(opt.sox);
+    std::string note;
+    const std::string cmd = rs41rx::build_pipeline(opt, have_sox && opt.force_sox, note);
+    log.info(note);
+    log.info("주파수 " + rs41::fmt_num(opt.freq_mhz, 6) + " MHz  명령: " + cmd);
+    if (opt.dry_run) return 0;
+
+    ProcPipe proc;
+    if (!proc.start(cmd)) {
+        log.error("수신 파이프라인을 시작하지 못했습니다.");
+        led.set_state(GpioLed::Error);
+        return 1;
+    }
+    led.set_state(scanning ? GpioLed::Scan : GpioLed::Scan);
+
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+    auto last_frame = clock::time_point{};
+    bool locked = false;
+    bool got_eof = false;
+
+    while (!g_stop) {
+        led.tick();
+        std::string line;
+        bool timed_out = false;
+        const bool ok = proc.read_line_timeout(line, 200, timed_out);
+        if (ok) {
+            if (rs41rx::handle_decoder_line(line, h)) {
+                locked = true;
+                last_frame = clock::now();
+                led.set_state(GpioLed::Locked);
+            }
+            continue;
+        }
+        if (!timed_out) {
+            // EOF 또는 오류
+            got_eof = true;
+            break;
+        }
+        const auto now = clock::now();
+        if (!locked && scanning) {
+            const auto elapsed =
+                std::chrono::duration_cast<std::chrono::seconds>(now - t0).count();
+            if (elapsed >= dwell_s) {
+                log.info("스캔 대기 시간 만료, 다음 주파수로 이동합니다.");
+                break;
+            }
+        }
+        if (locked && scanning) {
+            const auto silent =
+                std::chrono::duration_cast<std::chrono::seconds>(now - last_frame).count();
+            if (silent >= lock_timeout_s) {
+                log.info("잠금 시간 초과, 스캔을 재개합니다.");
+                break;
+            }
+        }
+    }
+    proc.stop();
+    if (got_eof && !g_stop && !scanning) {
+        log.warn("파이프라인이 종료되었습니다.");
+        return 2;  // 호출자가 재시작
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    rs41rx::setup_utf8_console();
+    rs41rx::install_stop_handler();
+
+    Options opt;
+    opt.iq = true;  // Pi 기본: IQ, sox 없음
+    opt.no_sox = true;
+    opt.csv_rotate_daily = true;
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto need = [&](const char* name) -> std::string {
+            if (i + 1 >= argc) {
+                std::cerr << name << " 에 값이 필요합니다.\n";
+                std::exit(2);
+            }
+            return argv[++i];
+        };
+        if (a == "-h" || a == "--help") {
+            print_usage(argv[0]);
+            return 0;
+        } else if (a == "--config") {
+            opt.config_path = need("--config");
+        } else if (a == "--freq") {
+            std::string err;
+            if (!rs41rx::parse_freq_mhz(need("--freq"), opt.freq_mhz, err)) {
+                std::cerr << err << "\n";
+                return 2;
+            }
+        } else if (a == "--scan") {
+            std::string err;
+            if (!rs41rx::parse_scan_list(need("--scan"), opt.scan, err)) {
+                std::cerr << err << "\n";
+                return 2;
+            }
+        } else if (a == "--scan-dwell") {
+            opt.scan_dwell_s = std::stoi(need("--scan-dwell"));
+        } else if (a == "--lock-timeout") {
+            opt.lock_timeout_s = std::stoi(need("--lock-timeout"));
+        } else if (a == "--ppm") {
+            opt.ppm = std::stoi(need("--ppm"));
+        } else if (a == "--gain") {
+            opt.gain = std::stod(need("--gain"));
+        } else if (a == "--device") {
+            opt.device = need("--device");
+        } else if (a == "--decoder") {
+            opt.decoder = need("--decoder");
+        } else if (a == "--rtl-fm") {
+            opt.rtl_fm = need("--rtl-fm");
+        } else if (a == "--sox") {
+            opt.sox = need("--sox");
+        } else if (a == "--iq" || a == "--no-sox") {
+            opt.iq = true;
+            opt.no_sox = true;
+            opt.force_sox = false;
+        } else if (a == "--use-sox") {
+            opt.force_sox = true;
+            opt.iq = false;
+            opt.no_sox = false;
+        } else if (a == "--output-dir") {
+            opt.output_dir = need("--output-dir");
+        } else if (a == "--csv") {
+            opt.csv = need("--csv");
+        } else if (a == "--csv-rotate") {
+            const std::string v = rs41::to_lower(need("--csv-rotate"));
+            opt.csv_rotate_daily = (v == "daily" || v == "day" || v == "on" || v == "true");
+        } else if (a == "--udp-host") {
+            opt.udp_host = need("--udp-host");
+        } else if (a == "--udp-port") {
+            opt.udp_port = std::stoi(need("--udp-port"));
+        } else if (a == "--udp-format") {
+            opt.udp_format = rs41::to_lower(need("--udp-format"));
+        } else if (a == "--gpio-led") {
+            opt.gpio_led = std::stoi(need("--gpio-led"));
+        } else if (a == "--log-file") {
+            opt.log_file = need("--log-file");
+        } else if (a == "--json-file") {
+            opt.json_file = need("--json-file");
+        } else if (a == "--file") {
+            opt.wav_in = need("--file");
+        } else if (a == "--jsnsubfrm") {
+            opt.jsnsubfrm = true;
+        } else if (a == "--invert") {
+            opt.invert = true;
+        } else if (a == "--daemon") {
+            opt.daemon = true;
+        } else if (a == "--dry-run") {
+            opt.dry_run = true;
+        } else {
+            std::cerr << "알 수 없는 옵션: " << a << "\n";
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    // 설정 파일을 먼저 읽고, 위에서 파싱한 CLI 로 덮어쓴다.
+    // (간단하게: 설정 먼저 로드하려면 경로만 미리 알고 있어야 한다. 이미 경로를 읽었음.
+    //  문제: CLI 값이 설정에 덮인다. 두 단계로 처리한다.)
+    if (!opt.config_path.empty()) {
+        Options from_file;
+        from_file.iq = true;
+        from_file.no_sox = true;
+        from_file.csv_rotate_daily = true;
+        std::string err;
+        if (!rs41rx::load_config_file(opt.config_path, from_file, err)) {
+            std::cerr << err << "\n";
+            return 2;
+        }
+        // CLI 로 명시된 항목만 유지하려고 argv 를 다시 적용한다.
+        Options merged = from_file;
+        merged.config_path = opt.config_path;
+        // argv 재적용 (config 제외)
+        for (int i = 1; i < argc; ++i) {
+            const std::string a = argv[i];
+            auto need = [&]() { return std::string(argv[++i]); };
+            std::string dummy;
+            if (a == "--config") {
+                ++i;
+            } else if (a == "--freq") {
+                rs41rx::parse_freq_mhz(need(), merged.freq_mhz, dummy);
+            } else if (a == "--scan") {
+                rs41rx::parse_scan_list(need(), merged.scan, dummy);
+            } else if (a == "--scan-dwell") {
+                merged.scan_dwell_s = std::stoi(need());
+            } else if (a == "--lock-timeout") {
+                merged.lock_timeout_s = std::stoi(need());
+            } else if (a == "--ppm") {
+                merged.ppm = std::stoi(need());
+            } else if (a == "--gain") {
+                merged.gain = std::stod(need());
+            } else if (a == "--device") {
+                merged.device = need();
+            } else if (a == "--decoder") {
+                merged.decoder = need();
+            } else if (a == "--rtl-fm") {
+                merged.rtl_fm = need();
+            } else if (a == "--sox") {
+                merged.sox = need();
+            } else if (a == "--iq" || a == "--no-sox") {
+                merged.iq = true;
+                merged.no_sox = true;
+                merged.force_sox = false;
+            } else if (a == "--use-sox") {
+                merged.force_sox = true;
+                merged.iq = false;
+                merged.no_sox = false;
+            } else if (a == "--output-dir") {
+                merged.output_dir = need();
+            } else if (a == "--csv") {
+                merged.csv = need();
+            } else if (a == "--csv-rotate") {
+                const std::string v = rs41::to_lower(need());
+                merged.csv_rotate_daily = (v == "daily" || v == "day" || v == "on" || v == "true");
+            } else if (a == "--udp-host") {
+                merged.udp_host = need();
+            } else if (a == "--udp-port") {
+                merged.udp_port = std::stoi(need());
+            } else if (a == "--udp-format") {
+                merged.udp_format = rs41::to_lower(need());
+            } else if (a == "--gpio-led") {
+                merged.gpio_led = std::stoi(need());
+            } else if (a == "--log-file") {
+                merged.log_file = need();
+            } else if (a == "--json-file") {
+                merged.json_file = need();
+            } else if (a == "--file") {
+                merged.wav_in = need();
+            } else if (a == "--jsnsubfrm") {
+                merged.jsnsubfrm = true;
+            } else if (a == "--invert") {
+                merged.invert = true;
+            } else if (a == "--daemon") {
+                merged.daemon = true;
+            } else if (a == "--dry-run") {
+                merged.dry_run = true;
+            }
+        }
+        opt = merged;
+    }
+
+    Logger log;
+    if (!opt.log_file.empty() && !log.open(opt.log_file)) {
+        std::cerr << "로그 파일을 열 수 없습니다: " << opt.log_file << "\n";
+        return 1;
+    }
+    if (!opt.config_path.empty()) log.info("설정 파일: " + opt.config_path);
+
+#ifndef _WIN32
+    if (opt.daemon && !rs41rx::maybe_daemonize(opt, log)) return 1;
+#endif
+
+    const bool offline = !opt.json_file.empty() || !opt.wav_in.empty();
+    if (!offline && opt.scan.empty() && !std::isfinite(opt.freq_mhz)) {
+        std::cerr << "--freq 또는 --scan (또는 설정 파일)이 필요합니다.\n";
+        print_usage(argv[0]);
+        return 2;
+    }
+    if (opt.scan.empty() && std::isfinite(opt.freq_mhz)) {
+        opt.scan.push_back(opt.freq_mhz);
+    }
+    for (double f : opt.scan) {
+        if (f < 400.0 || f > 406.0) {
+            std::cerr << "스캔 주파수가 400–406 MHz 를 벗어납니다.\n";
+            return 2;
+        }
+    }
+
+    RotatingCsv csv;
+    if (!opt.output_dir.empty() || !opt.csv.empty()) {
+        if (!csv.configure(opt.csv, opt.output_dir, opt.csv_rotate_daily && !opt.output_dir.empty())) {
+            log.error("CSV 출력 경로를 준비할 수 없습니다.");
+            return 1;
+        }
+        log.info(std::string("CSV 출력: ") +
+                 (opt.output_dir.empty() ? opt.csv : opt.output_dir) +
+                 (opt.csv_rotate_daily && !opt.output_dir.empty() ? " (일별 순환)" : ""));
+    }
+
+    UdpSender udp;
+    if (!opt.udp_host.empty()) {
+        std::string err;
+        if (!udp.configure(opt.udp_host, opt.udp_port, opt.udp_format, err)) {
+            log.error(err);
+            return 1;
+        }
+        log.info("UDP " + opt.udp_format + " → " + opt.udp_host + ":" +
+                 std::to_string(opt.udp_port));
+    }
+
+    GpioLed led;
+    led.configure(opt.gpio_led, log);
+
+    FrameHandlers h;
+    h.csv = (!opt.output_dir.empty() || !opt.csv.empty()) ? &csv : nullptr;
+    h.udp = udp.ready() ? &udp : nullptr;
+    h.log = &log;
+    h.echo_live = true;
+
+    if (!opt.json_file.empty()) {
+        return process_offline(opt, h, log);
+    }
+
+    const bool decoder_ok =
+        rs41rx::file_on_path(opt.decoder) || rs41rx::exists_file(opt.decoder);
+#ifdef _WIN32
+    const bool decoder_ok_win = rs41rx::file_on_path(opt.decoder + ".exe");
+#else
+    const bool decoder_ok_win = false;
+#endif
+    const bool have_decoder = decoder_ok || decoder_ok_win;
+    const bool have_rtl = rs41rx::file_on_path(opt.rtl_fm) || rs41rx::exists_file(opt.rtl_fm);
+
+    if (!opt.wav_in.empty()) {
+        if (!rs41rx::exists_file(opt.wav_in)) {
+            log.error("WAV 파일을 찾을 수 없습니다: " + opt.wav_in);
+            return 1;
+        }
+        if (!have_decoder) {
+            log.error("디코더를 찾을 수 없습니다: " + opt.decoder);
+            std::cerr << install_hints();
+            return 1;
+        }
+        opt.freq_mhz = std::isfinite(opt.freq_mhz) ? opt.freq_mhz : 403.0;
+        return run_pipeline_session(opt, h, log, led, false, 0, 0);
+    }
+
+    if (!have_rtl && !opt.dry_run) {
+        log.error("rtl_fm 을 찾을 수 없습니다 (" + opt.rtl_fm + ").");
+        std::cerr << install_hints();
+        return 1;
+    }
+    if (!have_decoder && !opt.dry_run) {
+        log.error("rs41mod 를 찾을 수 없습니다 (" + opt.decoder + ").");
+        std::cerr << install_hints();
+        return 1;
+    }
+
+    const bool scanning = opt.scan.size() > 1;
+    if (opt.dry_run) {
+        for (double f : opt.scan) {
+            opt.freq_mhz = f;
+            run_pipeline_session(opt, h, log, led, scanning, opt.scan_dwell_s, opt.lock_timeout_s);
+        }
+        return 0;
+    }
+
+    log.info(scanning ? "주파수 스캔을 시작합니다." : "단일 주파수 수신을 시작합니다.");
+    size_t idx = 0;
+    while (!g_stop) {
+        opt.freq_mhz = opt.scan[idx % opt.scan.size()];
+        const int rc =
+            run_pipeline_session(opt, h, log, led, scanning, opt.scan_dwell_s, opt.lock_timeout_s);
+        if (g_stop) break;
+        if (scanning) {
+            idx = (idx + 1) % opt.scan.size();
+        } else {
+            // 파이프라인 사망 시 잠시 후 재시작 (systemd 도 Restart=always)
+            if (rc != 0) {
+                led.set_state(GpioLed::Error);
+                log.warn("5초 후 수신을 다시 시작합니다.");
+#ifndef _WIN32
+                for (int i = 0; i < 50 && !g_stop; ++i) usleep(100000);
+#endif
+            }
+        }
+    }
+    led.set_state(GpioLed::Off);
+    log.info("종료. 디코딩된 프레임: " + std::to_string(h.decoded) +
+             (csv.last_path().empty() ? "" : "  CSV=" + csv.last_path()));
+    return 0;
+}

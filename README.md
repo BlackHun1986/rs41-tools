@@ -4,8 +4,10 @@ Vaisala **RS41** 라디오존데 로그 분석기와 RTL-SDR 수신 래퍼입니
 
 | 프로그램 | 역할 |
 | --- | --- |
-| `rs41_analyzer` | auto_rx / 일반 CSV 를 읽어 요약 출력, 고도-온도·고도-습도 프로파일(SVG) 저장, XDATA 덤프 |
+| `rs41_analyzer` | auto_rx / 일반 CSV 를 읽어 요약 출력, 고도-온도·고도-습도 프로파일(SVG) 저장, XDATA/EG 덤프 |
 | `rs41_receiver` | `rtl_fm` + (선택 `sox`) + `rs41mod` 파이프라인을 실행해 실시간 디코딩. 결과를 분석기가 읽는 CSV 로 저장 |
+| `rs41_receiver_pi` | 라즈베리파이 데몬: IQ 기본, 설정 파일, 일별 CSV, 주파수 스캔, UDP, GPIO LED |
+| `rs41_web` | 파이에서 돌아가는 웹 뷰어. 같은 LAN 의 PC 브라우저에서 `http://<파이IP>:8080` |
 
 두 프로그램은 **같은 auto_rx CSV 형식**으로 연결됩니다. 수신기가 쓴 CSV 를 분석기에 그대로 넣으면 됩니다.
 
@@ -34,7 +36,7 @@ git clone https://github.com/BlackHun1986/rs41-tools.git
 cd rs41-tools
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-# 실행 파일: build/rs41_analyzer , build/rs41_receiver
+# 실행 파일: build/rs41_analyzer , build/rs41_receiver , build/rs41_receiver_pi , build/rs41_web
 ```
 
 ### Windows — Visual Studio (MSVC)
@@ -173,10 +175,34 @@ RS41 은 프레임의 **0x7E AUX 블록**(위치 0x12B, 가변 길이 + CRC16)�
 | 0x04 | Wendell OIF411 |
 | 0x05 | Vaisala OIF411 |
 | 0x08 | CFH (Cryogenic Frost Point Hygrometer) |
+| 0x4C | EG Radiosonde (내장 변환기) |
 
-### 값 변환 파서는 아직 없습니다 (TBD)
+### EG Radiosonde (기기 ID 0x4C, `4C01...`)
 
-부분압·전류·온도 등으로 바꾸는 **변환 파서는 포함하지 않았습니다.** 기본 구현은 `RawHexDecoder`(원시 헥스)입니다. 아래 인터페이스로 나중에 직접 추가하면 됩니다.
+내장 `EgXdataDecoder` 가 이 ID 를 변환합니다. 입력은 `xdata=4C01` + 본문 20헥스이거나, 접두사 없는 `4C01...` 입니다(대소문자 무시).
+
+본문 배치(`phy_uart_parser.c` 의 `send_EG_Data()`, 참조표 `samples/eg_xdata_4C01_reference.csv`):
+
+| 필드 | 헥스 자리 | 변환 |
+| --- | --- | --- |
+| `d_cnt` (count) | 1 | 헥스 한 자리 |
+| battery (V) | 3 | uint12 / 100  (예: `00C` → 0.12) |
+| internal_temp (°C) | 4 | int16 signed / 100  (예: `CD67` → -129.53) |
+| voltage (V) | 6 | int24 signed × 2.5 / 2²³  (예: `E0D1E9` → -0.608985) |
+| sensor_temp (°C) | 4 | int16 signed / 100. **센서 보드 온도**이지 습도가 아닙니다 |
+| reserved | 2 | 원시 헥스 |
+
+수신기 실시간 줄에 변환값이 나오고, CSV 에는 `eg_count,eg_battery_v,eg_internal_temp_c,eg_voltage_v,eg_sensor_temp_c` 열이 붙습니다. 분석기 요약에는 각 필드의 최소/최대가 나오며, `--xdata` 덤프와 (데이터가 있으면) `*_eg.svg` 그래프(고도–센서온도, 고도–전압)를 만듭니다. 웹 뷰어 XDATA 패널에도 같은 변환이 표시됩니다.
+
+단위 시험:
+
+```bash
+./build/test_eg_xdata samples/eg_xdata_4C01_reference.csv
+```
+
+### 다른 기기 변환기를 추가하는 방법
+
+0x4C 이외의 ID 는 기본이 `RawHexDecoder`(원시 헥스)입니다. 아래 인터페이스로 추가합니다.
 
 ### 변환기를 추가하는 방법
 
@@ -210,12 +236,88 @@ static const bool kReg = [] {
 
 등록되지 않은 ID 는 자동으로 `RawHexDecoder` 가 처리합니다.
 
+
+## 라즈베리파이
+
+Pi 3/4/5, Raspberry Pi OS 64비트(권장) 또는 32비트에서 `rs41_receiver_pi` 와 `rs41_web` 을 헤드리스로 돌릴 수 있습니다. 기본 수신은 sox 없는 **IQ 파이프라인**(`rtl_fm -M raw -F9 -s 48k`)이라 CPU 부담이 적습니다.
+
+### 하드웨어
+
+- Raspberry Pi 3/4/5 + Raspberry Pi OS
+- RTL-SDR 동글 (USB)
+- 400–406 MHz 용 안테나
+- 유선 이더넷 (PC 와 공유기, 또는 PC 와 직접 케이블)
+
+### 설치
+
+파이에서:
+
+```bash
+sudo apt update
+sudo apt install git
+git clone https://github.com/BlackHun1986/rs41-tools.git
+cd rs41-tools
+sudo bash raspberrypi/install.sh --enable
+sudo nano /etc/rs41-tools/rs41_receiver.conf   # freq= 를 실제 주파수에 맞게
+sudo systemctl start rs41-receiver rs41-web
+```
+
+스크립트가 하는 일: `build-essential cmake git rtl-sdr` 설치, DVB 커널 드라이버 블랙리스트, `rs1729/RS` 에서 `rs41mod` 빌드, 이 저장소 빌드/설치, `rs41` 시스템 사용자, systemd 유닛.
+
+### 서비스
+
+```bash
+sudo systemctl enable --now rs41-receiver rs41-web
+sudo systemctl status rs41-receiver rs41-web
+journalctl -u rs41-receiver -f
+journalctl -u rs41-web -f
+```
+
+CSV 와 로그는 `/var/log/rs41-tools/` 에 일별로 `SERIAL_YYYYMMDD.csv` 로 쌓입니다. GPIO LED(`gpio_led=`)는 `pinctrl` / `raspi-gpio` / `gpioset` / sysfs 가 있을 때만 쓰며, 없으면 그냥 건너뜁니다.
+
+주파수 스캔 예 (`rs41_receiver.conf`):
+
+```
+scan=403.0,403.5,404.0
+scan_dwell_s=20
+lock_timeout_s=45
+```
+
+목록을 순회하다가 프레임이 나오면 잠그고, `lock_timeout_s` 동안 프레임이 없으면 스캔을 재개합니다.
+
+PC 로 JSON 을 직접 보내고 싶으면 `udp_host` 를 PC 주소로 바꾸면 됩니다. 웹 뷰어만 쓸 때는 `127.0.0.1:50000` 으로 두는 것이 좋습니다.
+
+교차 컴파일(개발 PC 에서 aarch64 바이너리):
+
+```bash
+sudo apt install g++-aarch64-linux-gnu
+cmake -S . -B build-aarch64 -DCMAKE_TOOLCHAIN_FILE=raspberrypi/toolchain-aarch64.cmake -DCMAKE_BUILD_TYPE=Release
+cmake --build build-aarch64 -j
+```
+
+### 유선 LAN 에서 웹 뷰어 열기
+
+1. 파이와 PC 를 **같은 공유기**에 이더넷으로 연결하거나, 교차/일반 기가비트 케이블로 **직접 연결**합니다.
+2. 파이에서 IP 를 확인합니다: `hostname -I` 또는 `ip -4 addr`.
+3. PC 브라우저에서 `http://<파이IP>:8080` 을 엽니다.
+4. mDNS 가 되면 `http://raspberrypi.local:8080` 도 됩니다 (호스트 이름은 설정에 따라 다름).
+
+고정 IP (선택):
+
+- NetworkManager (최근 Raspberry Pi OS): `sudo nmcli connection modify "Wired connection 1" ipv4.addresses 192.168.1.50/24 ipv4.gateway 192.168.1.1 ipv4.method manual && sudo nmcli connection up "Wired connection 1"`
+- dhcpcd (구버전): `/etc/dhcpcd.conf` 에 `interface eth0` / `static ip_address=192.168.1.50/24` / `static routers=192.168.1.1`
+
+뷰어에는 **로그인/인증이 없습니다.** 방화면이나 공인 IP 에 포트를 열지 말고, 신뢰할 수 있는 로컬 유선망에서만 쓰세요. `web_bind=0.0.0.0` 이 기본이라 LAN 의 다른 기기도 접속할 수 있습니다.
+
+웹에서 할 수 있는 것: 실시간 상태(일련번호, 주파수, 마지막 프레임, SNR, 위치/고도/PTU), 고도-온도·고도-습도·고도-시간 그래프, 오프라인 궤적 캔버스와 OpenStreetMap 링크, XDATA/EG 패널, 최근 프레임 표, 지난 CSV 선택, CSV 다운로드. 자동 새로고침은 SSE(+폴링 백업)입니다.
+
 ## 시험
 
 Linux:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+./build/test_eg_xdata samples/eg_xdata_4C01_reference.csv
 bash tests/smoke.sh
 ```
 
@@ -229,7 +331,8 @@ bash tests/smoke.sh
 
 - `rs41_receiver` 는 래퍼입니다. 프레임 복조/복호는 `rs41mod` 에 의존합니다.
 - 온도·습도 값은 디코더가 복원한 것이며, 공식 기상 분석용 보정을 보장하지 않습니다(auto_rx 와 같은 취지).
-- XDATA 물리량 변환은 TBD 입니다.
+- XDATA 중 EG(0x4C) 만 내장 변환기가 있습니다. 다른 기기 값은 원시 헥스로 남습니다.
+- `rs41_web` 은 인증이 없으니 LAN 전용입니다.
 - SVG 한글 레이블은 `Malgun Gothic` / `Noto Sans CJK KR` 등이 있는 환경에서 잘 보입니다. 글꼴이 없으면 영문 축 제목은 그대로 읽을 수 있습니다.
 - Windows 에서 실시간 파이프라인은 `cmd.exe` 와 PATH 상의 `rtl_fm`/`sox`/`rs41mod` 가 필요합니다.
 
@@ -237,3 +340,4 @@ bash tests/smoke.sh
 
 MIT License. 자세한 내용은 [LICENSE](LICENSE) 를 참고하세요.
 `rs41mod` 와 rtl-sdr, SoX 는 각각의 라이선스를 따릅니다.
+웹 뷰어는 [cpp-httplib](https://github.com/yhirose/cpp-httplib) (MIT, `third_party/`) 를 포함합니다.
