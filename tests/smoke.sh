@@ -146,20 +146,34 @@ else
   fail=$((fail + 1))
 fi
 
-echo "== 분석기: EG 합성 비행 =="
+echo "== 분석기: XDATA 변환값 그래프 (합성 비행) =="
 "${ANALYZER}" "${ROOT}/samples/sample_eg_flight.csv" \
   -o "${TMP}/eg_profile.svg" --xdata "${TMP}/eg_xdata.csv" \
+  --xdata-field battery_v \
   > "${TMP}/eg_summary.txt"
 grep -q "EGDEMO01" "${TMP}/eg_summary.txt" && a=1 || a=0
 check "EG 비행 일련번호" "${a}"
 grep -q "0x4C" "${TMP}/eg_summary.txt" && a=1 || a=0
-check "EG ID 0x4C 요약" "${a}"
-grep -q "센서온도" "${TMP}/eg_summary.txt" && a=1 || a=0
-check "EG 센서온도 범위" "${a}"
+check "XDATA ID 0x4C 요약" "${a}"
+grep -q "XDATA 변환값" "${TMP}/eg_summary.txt" && a=1 || a=0
+check "XDATA 변환값 범위" "${a}"
+grep -q "센서 온도" "${TMP}/eg_summary.txt" && a=1 || a=0
+check "센서 온도 범위" "${a}"
 grep -q "eg_voltage_v" "${TMP}/eg_xdata.csv" && grep -q "\-0.608" "${TMP}/eg_xdata.csv" && a=1 || a=0
-check "EG 덤프 전압 열" "${a}"
-[[ -s "${TMP}/eg_profile_eg.svg" ]] && grep -q "<svg" "${TMP}/eg_profile_eg.svg" && a=1 || a=0
-check "EG 고도-전압/온도 SVG" "${a}"
+check "XDATA 덤프 전압 열" "${a}"
+[[ -s "${TMP}/eg_profile_xdata.svg" ]] && grep -q "<svg" "${TMP}/eg_profile_xdata.svg" && a=1 || a=0
+check "XDATA 변환값 SVG" "${a}"
+grep -q "XDATA (변환값)" "${TMP}/eg_profile_xdata.svg" && a=1 || a=0
+check "SVG 제목이 XDATA (변환값)" "${a}"
+grep -q "배터리" "${TMP}/eg_profile_xdata.svg" && grep -q "전압" "${TMP}/eg_profile_xdata.svg" && a=1 || a=0
+check "SVG 에 배터리·전압 패널" "${a}"
+grep -q "고도" "${TMP}/eg_profile_xdata.svg" && grep -q "시각" "${TMP}/eg_profile_xdata.svg" && a=1 || a=0
+check "SVG 고도·시간 축" "${a}"
+# 제목에 EG 브랜딩이 기본 UI 로 쓰이지 않을 것
+if grep -q "EG XDATA" "${TMP}/eg_profile_xdata.svg"; then a=0; else a=1; fi
+check "SVG 제목에 EG 브랜딩 없음" "${a}"
+grep -q "XDATA 고도" "${TMP}/eg_summary.txt" && grep -q "battery_v\|배터리" "${TMP}/eg_summary.txt" && a=1 || a=0
+check "ASCII --xdata-field battery_v" "${a}"
 
 echo "== 파이 수신기 =="
 if [[ -x "${BUILD}/rs41_receiver_pi" ]]; then
@@ -223,7 +237,9 @@ if [[ -x "${BUILD}/rs41_web" ]]; then
     check "GET /api/status" "${a}"
     curl -fsS "http://127.0.0.1:${WEB_PORT}/api/flight?file=EGDEMO01_20260315.csv" -o "${TMP}/api_flight.json"
     grep -q "0x4C" "${TMP}/api_flight.json" && grep -q "batt=" "${TMP}/api_flight.json" && a=1 || a=0
-    check "GET /api/flight EG 변환" "${a}"
+    check "GET /api/flight XDATA 변환 텍스트" "${a}"
+    grep -q "xdata_fields" "${TMP}/api_flight.json" && grep -q "battery_v" "${TMP}/api_flight.json" && a=1 || a=0
+    check "GET /api/flight XDATA 그래프 필드" "${a}"
     curl -fsS "http://127.0.0.1:${WEB_PORT}/api/download?file=EGDEMO01_20260315.csv" -o "${TMP}/dl.csv"
     grep -q "EGDEMO01" "${TMP}/dl.csv" && a=1 || a=0
     check "GET /api/download" "${a}"

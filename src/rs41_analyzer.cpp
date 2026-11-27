@@ -11,6 +11,7 @@
 #include "xdata.hpp"
 
 #include <cmath>
+#include <ctime>
 #include <cstdio>
 #include <stdexcept>
 #include <cstdlib>
@@ -56,8 +57,12 @@ void print_usage(const char* argv0) {
         << "  --show               터미널에 ASCII 그래프를 함께 출력\n"
         << "  --no-split           버스트 이후 하강 구간을 색으로 나누지 않음\n"
         << "  --gnuplot            gnuplot 이 있으면 PNG/SVG 도 생성\n"
-        << "  --xdata [FILE]       프레임별 XDATA 덤프 (EG 변환 열 포함, 생략 시 <입력>_xdata.csv)\n"
-        << "  --no-eg-plot         EG(0x4C) 센서온도·전압 대 고도 SVG 를 만들지 않음\n"
+        << "  --xdata [FILE]       프레임별 XDATA 덤프 (변환 열 포함, 생략 시 <입력>_xdata.csv)\n"
+        << "  --xdata-field NAME   선택한 XDATA 변환 필드를 터미널 ASCII 그래프로 출력\n"
+        << "                       (예: battery_v, voltage_v, 0x4C.sensor_temp_c)\n"
+        << "  --no-xdata-plot      XDATA 변환값 SVG 를 만들지 않음\n"
+        << "  --no-eg-plot         --no-xdata-plot 과 같음 (구형 별칭)\n"
+        << "  --raw-xdata-plot     변환기가 없는 ID 의 원시 바이트도 SVG 에 포함\n"
         << "  --no-extra-cols      정리된 CSV 저장 시 xdata_ids/EG 열을 넣지 않음\n"
         << "  --export-csv FILE    정규화한 auto_rx 형식 CSV 로 저장\n"
         << "  -h, --help           이 도움말\n"
@@ -68,7 +73,8 @@ void print_usage(const char* argv0) {
         << "    humidity/rh/hum, pressure, time/timestamp 등)\n"
         << "  결측/센티널(-273, -1, -99 등)은 무시하고, 시간이 있으면 시간순 정렬합니다.\n"
         << "  XDATA(aux_data) 가 있으면 요약과 --xdata 덤프에 포함합니다.\n"
-        << "  기기 0x4C (EG, 4C01...) 는 내장 변환기로 배터리·온도·전압을 해석합니다.\n";
+        << "  XDATA 가 있으면 변환값이 있는 필드를 고도/시간 그래프(*_xdata.svg)로 저장합니다.\n"
+        << "  기기 0x4C (4C01...) 는 내장 변환기로 배터리·온도·전압을 해석합니다.\n";
 }
 
 std::string normalize_col(std::string name) {
@@ -492,27 +498,21 @@ void print_summary(const std::vector<Telemetry>& rows, const std::string& path,
             std::cout << "  " << s << "\n";
         }
     }
-    int n_eg = 0;
-    double bmin=NAN,bmax=NAN, tmin=NAN,tmax=NAN, vmin=NAN,vmax=NAN, smin=NAN,smax=NAN;
-    auto acc = [](double v, double& lo, double& hi) {
-        if (!std::isfinite(v)) return;
-        lo = std::isfinite(lo) ? std::min(lo, v) : v;
-        hi = std::isfinite(hi) ? std::max(hi, v) : v;
-    };
-    for (const auto& r : rows) {
-        if (!r.has_eg) continue;
-        ++n_eg;
-        acc(r.eg_battery_v, bmin, bmax);
-        acc(r.eg_internal_temp_c, tmin, tmax);
-        acc(r.eg_voltage_v, vmin, vmax);
-        acc(r.eg_sensor_temp_c, smin, smax);
-    }
-    std::cout << "EG (0x4C) 프레임 수: " << n_eg << "\n";
-    if (n_eg > 0) {
-        std::cout << "  배터리(V): " << rs41::fmt_num(bmin, 2) << " ~ " << rs41::fmt_num(bmax, 2) << "\n";
-        std::cout << "  내부온도(°C): " << rs41::fmt_num(tmin, 2) << " ~ " << rs41::fmt_num(tmax, 2) << "\n";
-        std::cout << "  전압(V): " << rs41::fmt_num(vmin, 6) << " ~ " << rs41::fmt_num(vmax, 6) << "\n";
-        std::cout << "  센서온도(°C): " << rs41::fmt_num(smin, 2) << " ~ " << rs41::fmt_num(smax, 2) << "\n";
+    const auto xseries = rs41::collect_decoded_series(rows);
+    if (!xseries.empty()) {
+        std::cout << "XDATA 변환값:\n";
+        for (const auto& s : xseries) {
+            double lo = NAN, hi = NAN;
+            for (double v : s.values) {
+                if (!std::isfinite(v)) continue;
+                lo = std::isfinite(lo) ? std::min(lo, v) : v;
+                hi = std::isfinite(hi) ? std::max(hi, v) : v;
+            }
+            std::cout << "  " << s.id_key << "  " << s.name;
+            if (!s.unit.empty()) std::cout << " (" << s.unit << ")";
+            std::cout << ": " << rs41::fmt_num(lo, s.precision) << " ~ "
+                      << rs41::fmt_num(hi, s.precision) << "  (" << s.values.size() << "점)\n";
+        }
     }
     std::cout << "========================================\n";
 }
@@ -605,16 +605,45 @@ std::string svg_polyline(const Series& s, double x0, double y0, double w, double
     return oss.str();
 }
 
+std::string fmt_hms_utc(double unix_s) {
+    if (!std::isfinite(unix_s)) return "";
+    const time_t t = static_cast<time_t>(unix_s);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
+    return buf;
+}
+
+int tick_decimals(double lo, double hi) {
+    const double span = std::fabs(hi - lo);
+    if (span < 0.02) return 4;
+    if (span < 0.2) return 3;
+    if (span < 2.0) return 2;
+    if (span < 100.0) return 1;
+    return 0;
+}
+
 void write_panel(std::ostringstream& svg, double ox, double oy, double w, double h,
                  const std::string& title, const std::string& xlabel, const std::string& ylabel,
-                 const Series& ascent, const Series& descent, bool split, double ymin, double ymax) {
+                 const Series& ascent, const Series& descent, bool split, double ymin, double ymax,
+                 bool x_is_time = false) {
+    static int clip_seq = 0;
+    const int clip_id = ++clip_seq;
     Series all = ascent;
     all.x.insert(all.x.end(), descent.x.begin(), descent.x.end());
     all.y.insert(all.y.end(), descent.y.begin(), descent.y.end());
     double xmin, xmax;
     minmax(all.x, xmin, xmax);
     nice_range(xmin, xmax);
-    // ymin/ymax already prepared
+    if (!(ymax > ymin)) {
+        minmax(all.y, ymin, ymax);
+        nice_range(ymin, ymax, 0.08);
+    }
 
     const char* font =
         "'Malgun Gothic','맑은 고딕','Noto Sans CJK KR','Noto Sans KR',"
@@ -640,15 +669,16 @@ void write_panel(std::ostringstream& svg, double ox, double oy, double w, double
             << "\" stroke=\"#eeeeee\"/>\n";
         svg << "<text x=\"" << (px - 8) << "\" y=\"" << (yy + 4)
             << "\" text-anchor=\"end\" font-size=\"11\" font-family=\"" << font << "\" fill=\"#555\">"
-            << rs41::fmt_num(gv, (std::fabs(gv) >= 100 ? 0 : 1)) << "</text>\n";
+            << rs41::fmt_num(gv, tick_decimals(ymin, ymax)) << "</text>\n";
     }
     for (double gv : xt) {
         const double xx = px + (gv - xmin) / (xmax - xmin) * pw;
         svg << "<line x1=\"" << xx << "\" y1=\"" << py << "\" x2=\"" << xx << "\" y2=\"" << (py + ph)
             << "\" stroke=\"#eeeeee\"/>\n";
+        const std::string lab = x_is_time ? fmt_hms_utc(gv) : rs41::fmt_num(gv, tick_decimals(xmin, xmax));
         svg << "<text x=\"" << xx << "\" y=\"" << (py + ph + 18)
             << "\" text-anchor=\"middle\" font-size=\"11\" font-family=\"" << font
-            << "\" fill=\"#555\">" << rs41::fmt_num(gv, 1) << "</text>\n";
+            << "\" fill=\"#555\">" << xml_escape(lab) << "</text>\n";
     }
     svg << "<rect x=\"" << px << "\" y=\"" << py << "\" width=\"" << pw << "\" height=\"" << ph
         << "\" fill=\"none\" stroke=\"#444\"/>\n";
@@ -661,9 +691,9 @@ void write_panel(std::ostringstream& svg, double ox, double oy, double w, double
         << "\" fill=\"#333\" transform=\"rotate(-90 " << (ox + 16) << " " << (oy + h / 2) << ")\">"
         << xml_escape(ylabel) << "</text>\n";
 
-    svg << "<clipPath id=\"clip_" << static_cast<int>(ox) << "\"><rect x=\"" << px << "\" y=\"" << py
+    svg << "<clipPath id=\"clip_" << clip_id << "\"><rect x=\"" << px << "\" y=\"" << py
         << "\" width=\"" << pw << "\" height=\"" << ph << "\"/></clipPath>\n";
-    svg << "<g clip-path=\"url(#clip_" << static_cast<int>(ox) << ")\">\n";
+    svg << "<g clip-path=\"url(#clip_" << clip_id << ")\">\n";
     if (split) {
         svg << svg_polyline(ascent, px, py, pw, ph, xmin, xmax, ymin, ymax, "#1f4e8c", 2.0);
         svg << svg_polyline(descent, px, py, pw, ph, xmin, xmax, ymin, ymax, "#d35400", 2.0);
@@ -870,51 +900,131 @@ void write_gnuplot_dat(const std::string& path, const std::vector<Telemetry>& ro
 }
 
 
-bool write_eg_svg(const std::string& path, const std::vector<Telemetry>& rows) {
-    Series v_up, v_dn, t_up, t_dn;
-    const size_t ib = burst_index(rows);
-    for (size_t i = 0; i < rows.size(); ++i) {
-        const auto& r = rows[i];
-        if (!r.has_eg || !rs41::valid_alt(r.alt)) continue;
-        const bool up = i <= ib;
-        Series& vs = up ? v_up : v_dn;
-        Series& ts = up ? t_up : t_dn;
-        if (std::isfinite(r.eg_voltage_v)) { vs.x.push_back(r.eg_voltage_v); vs.y.push_back(r.alt); }
-        if (std::isfinite(r.eg_sensor_temp_c)) { ts.x.push_back(r.eg_sensor_temp_c); ts.y.push_back(r.alt); }
+void series_to_xy(const rs41::XdataFieldSeries& s, bool vs_alt, bool want_down,
+                  Series& out) {
+    for (size_t i = 0; i < s.values.size(); ++i) {
+        const bool down = i < s.descent.size() && s.descent[i];
+        if (want_down != down) continue;
+        if (vs_alt) {
+            if (!rs41::valid_alt(s.alts[i]) || !std::isfinite(s.values[i])) continue;
+            out.x.push_back(s.values[i]);
+            out.y.push_back(s.alts[i]);
+        } else {
+            if (!std::isfinite(s.times[i]) || !std::isfinite(s.values[i])) continue;
+            out.x.push_back(s.times[i]);
+            out.y.push_back(s.values[i]);
+        }
     }
-    if (v_up.x.empty() && v_dn.x.empty() && t_up.x.empty() && t_dn.x.empty()) return false;
+}
 
-    double ymin = 1e99, ymax = -1e99;
-    auto accy = [&](const Series& s) {
-        for (double y : s.y) { ymin = std::min(ymin, y); ymax = std::max(ymax, y); }
+std::string field_label(const rs41::XdataFieldSeries& s) {
+    std::string lab = s.name;
+    if (!s.unit.empty()) lab += " (" + s.unit + ")";
+    return lab;
+}
+
+void ascii_xdata_plot(const rs41::XdataFieldSeries& s, bool vs_alt) {
+    Series up, dn;
+    series_to_xy(s, vs_alt, false, up);
+    series_to_xy(s, vs_alt, true, dn);
+    Series all = up;
+    all.x.insert(all.x.end(), dn.x.begin(), dn.x.end());
+    all.y.insert(all.y.end(), dn.y.begin(), dn.y.end());
+    const std::string lab = field_label(s);
+    if (all.x.empty()) {
+        std::cout << "XDATA " << lab << "  (그릴 데이터가 없습니다)\n";
+        return;
+    }
+    const int W = 56, H = 18;
+    double xmin, xmax, ymin, ymax;
+    minmax(all.x, xmin, xmax);
+    minmax(all.y, ymin, ymax);
+    nice_range(xmin, xmax);
+    nice_range(ymin, ymax, 0.08);
+    std::vector<std::string> grid(H, std::string(W, ' '));
+    auto plot = [&](const Series& ser, char ch) {
+        for (size_t i = 0; i < ser.x.size(); ++i) {
+            int cx = static_cast<int>((ser.x[i] - xmin) / (xmax - xmin) * (W - 1));
+            int cy = static_cast<int>((ser.y[i] - ymin) / (ymax - ymin) * (H - 1));
+            cx = std::max(0, std::min(W - 1, cx));
+            cy = std::max(0, std::min(H - 1, cy));
+            grid[H - 1 - cy][static_cast<size_t>(cx)] = ch;
+        }
     };
-    accy(v_up); accy(v_dn); accy(t_up); accy(t_dn);
-    if (ymin > ymax) { ymin = 0; ymax = 1000; }
-    const double raw_ymin = ymin;
-    nice_range(ymin, ymax, 0.04);
-    if (raw_ymin >= 0.0 && ymin < 0.0) ymin = 0.0;
+    plot(up, '+');
+    plot(dn, 'o');
+    if (vs_alt) {
+        std::cout << "XDATA 고도–" << lab << "  (Y=" << rs41::fmt_num(ymax, 0) << " .. "
+                  << rs41::fmt_num(ymin, 0) << " m, X=" << rs41::fmt_num(xmin, s.precision)
+                  << " .. " << rs41::fmt_num(xmax, s.precision);
+        if (!s.unit.empty()) std::cout << " " << s.unit;
+        std::cout << ")\n";
+    } else {
+        std::cout << "XDATA 시간–" << lab << "  (Y=" << rs41::fmt_num(ymin, s.precision) << " .. "
+                  << rs41::fmt_num(ymax, s.precision);
+        if (!s.unit.empty()) std::cout << " " << s.unit;
+        std::cout << ", X=" << fmt_hms_utc(xmin) << " .. " << fmt_hms_utc(xmax) << " UTC)\n";
+    }
+    std::cout << "  +" << std::string(W, '-') << "+\n";
+    for (const auto& row : grid) std::cout << "  |" << row << "|\n";
+    std::cout << "  +" << std::string(W, '-') << "+\n";
+    std::cout << "    + 상승   o 하강    " << s.id_key << "\n";
+}
 
-    const double W = 1200, H = 640, margin = 20, gap = 16;
+bool write_xdata_svg(const std::string& path, const std::vector<rs41::XdataFieldSeries>& series,
+                     const std::string& serial, bool raw_fallback) {
+    if (series.empty()) return false;
+    const double W = 1200, margin = 20, gap = 16, header = 52, ph = 280;
     const double pw = (W - margin * 2 - gap) / 2.0;
-    const double ph = H - margin * 2 - 36;
+    const int n = static_cast<int>(series.size());
+    const double H = header + n * ph + (n - 1) * gap + margin;
     std::ostringstream svg;
     svg << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
     svg << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" << W << "\" height=\"" << H
         << "\" viewBox=\"0 0 " << W << " " << H << "\">\n";
     svg << "<rect width=\"100%\" height=\"100%\" fill=\"#f7f7f4\"/>\n";
-    const std::string serial = first_nonempty_serial(rows);
-    std::string head = "EG XDATA (0x4C)  —  sensor temp & voltage vs altitude";
-    if (serial != "-") head += "  —  " + serial;
+    std::string head = raw_fallback ? "XDATA (미변환 원시 값)" : "XDATA (변환값)";
+    if (!serial.empty() && serial != "-") head += "  —  " + serial;
     const char* font =
         "'Malgun Gothic','맑은 고딕','Noto Sans CJK KR','Noto Sans KR',"
         "'Apple SD Gothic Neo','Segoe UI',sans-serif";
-    svg << "<text x=\"" << (W / 2) << "\" y=\"24\" text-anchor=\"middle\" font-size=\"18\" "
+    svg << "<text x=\"" << (W / 2) << "\" y=\"28\" text-anchor=\"middle\" font-size=\"18\" "
         << "font-weight=\"700\" font-family=\"" << font << "\" fill=\"#111\">" << xml_escape(head)
         << "</text>\n";
-    write_panel(svg, margin, 40, pw, ph, "Altitude vs Sensor Temp / 고도-센서온도",
-                "Sensor temp (°C) / 센서 보드 온도", "Altitude (m) / 고도", t_up, t_dn, true, ymin, ymax);
-    write_panel(svg, margin + pw + gap, 40, pw, ph, "Altitude vs Voltage / 고도-전압",
-                "Voltage (V) / 센서 전압", "Altitude (m) / 고도", v_up, v_dn, true, ymin, ymax);
+
+    for (int i = 0; i < n; ++i) {
+        const auto& s = series[static_cast<size_t>(i)];
+        Series a_up, a_dn, t_up, t_dn;
+        series_to_xy(s, true, false, a_up);
+        series_to_xy(s, true, true, a_dn);
+        series_to_xy(s, false, false, t_up);
+        series_to_xy(s, false, true, t_dn);
+        const double oy = header + i * (ph + gap);
+        const std::string lab = field_label(s);
+        // 왼쪽: 값 vs 고도 (X=값, Y=고도)
+        double ymin = 1e99, ymax = -1e99;
+        auto accy = [&](const Series& ser) {
+            for (double y : ser.y) {
+                ymin = std::min(ymin, y);
+                ymax = std::max(ymax, y);
+            }
+        };
+        accy(a_up);
+        accy(a_dn);
+        if (ymin <= ymax && rs41::valid_alt(ymin)) {
+            const double raw_ymin = ymin;
+            nice_range(ymin, ymax, 0.04);
+            if (raw_ymin >= 0.0 && ymin < 0.0) ymin = 0.0;
+        } else {
+            ymin = 0;
+            ymax = -1;  // auto (no alt points)
+        }
+        write_panel(svg, margin, oy, pw, ph, "고도 – " + lab, lab, "고도 (m)", a_up, a_dn, true,
+                    ymin, ymax, false);
+        // 오른쪽: 시간 vs 값 (X=시간, Y=값)
+        write_panel(svg, margin + pw + gap, oy, pw, ph, "시간 – " + lab, "시각 (UTC)", lab, t_up,
+                    t_dn, true, 0, -1, true);
+    }
     svg << "</svg>\n";
     std::ofstream out(path);
     if (!out) return false;
@@ -976,8 +1086,9 @@ int main(int argc, char** argv) {
 
     std::string input, out_svg, xdata_path, export_csv;
     bool show = false, split = true, use_gnuplot = false, extra_cols = true;
-    bool xdata_requested = false, eg_plot = true;
+    bool xdata_requested = false, xdata_plot = true, raw_xdata_plot = false;
     bool xdata_path_set = false;
+    std::string xdata_field;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1005,8 +1116,12 @@ int main(int argc, char** argv) {
                 xdata_path = argv[++i];
                 xdata_path_set = true;
             }
-        } else if (a == "--no-eg-plot") {
-            eg_plot = false;
+        } else if (a == "--no-eg-plot" || a == "--no-xdata-plot") {
+            xdata_plot = false;
+        } else if (a == "--raw-xdata-plot") {
+            raw_xdata_plot = true;
+        } else if (a == "--xdata-field") {
+            xdata_field = need("--xdata-field");
         } else if (a == "--no-extra-cols") {
             extra_cols = false;
         } else if (a == "--export-csv") {
@@ -1048,20 +1163,50 @@ int main(int argc, char** argv) {
     } else {
         std::cerr << "SVG 를 저장하지 못했습니다: " << out_svg << "\n";
     }
-    if (eg_plot) {
-        bool any_eg = false;
-        for (const auto& r : loaded.rows) {
-            if (r.has_eg) { any_eg = true; break; }
+    auto decoded_series = rs41::collect_decoded_series(loaded.rows);
+    auto raw_series = rs41::collect_raw_series(loaded.rows);
+    if (xdata_plot) {
+        std::vector<rs41::XdataFieldSeries> plot_series = decoded_series;
+        bool used_raw = false;
+        if (plot_series.empty() && !raw_series.empty()) {
+            plot_series = raw_series;
+            used_raw = true;
+        } else if (raw_xdata_plot && !raw_series.empty()) {
+            plot_series.insert(plot_series.end(), raw_series.begin(), raw_series.end());
+            used_raw = true;
         }
-        if (any_eg) {
-            std::string eg_path = out_svg;
-            const auto dot = eg_path.find_last_of('.');
-            if (dot != std::string::npos) eg_path = eg_path.substr(0, dot);
-            eg_path += "_eg.svg";
-            if (write_eg_svg(eg_path, loaded.rows)) {
-                std::cout << "EG 그래프 저장: " << eg_path << "\n";
+        if (!plot_series.empty()) {
+            std::string xd_path = out_svg;
+            const auto dot = xd_path.find_last_of('.');
+            if (dot != std::string::npos) xd_path = xd_path.substr(0, dot);
+            xd_path += "_xdata.svg";
+            const std::string serial = first_nonempty_serial(loaded.rows);
+            if (write_xdata_svg(xd_path, plot_series, serial, used_raw && decoded_series.empty())) {
+                std::cout << "XDATA 그래프 저장: " << xd_path << "\n";
             }
         }
+    }
+
+    if (!xdata_field.empty()) {
+        std::vector<rs41::XdataFieldSeries> all = decoded_series;
+        all.insert(all.end(), raw_series.begin(), raw_series.end());
+        const auto* s = rs41::find_series(all, xdata_field);
+        if (!s) {
+            std::cerr << "알 수 없는 XDATA 필드: " << xdata_field << "\n";
+            if (all.empty()) {
+                std::cerr << "이 로그에는 그릴 수 있는 XDATA 변환값이 없습니다.\n";
+            } else {
+                std::cerr << "사용 가능한 필드:\n";
+                for (const auto& f : all) {
+                    std::cerr << "  " << f.id_key << "  (" << f.name;
+                    if (!f.unit.empty()) std::cerr << ", " << f.unit;
+                    std::cerr << ")\n";
+                }
+            }
+            return 2;
+        }
+        ascii_xdata_plot(*s, true);
+        ascii_xdata_plot(*s, false);
     }
 
     if (show) {

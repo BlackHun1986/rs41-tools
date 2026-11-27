@@ -88,7 +88,45 @@ static std::string point_json(const rs41::Telemetry& t) {
       << ",\"vel_v\":" << json_num(t.vel_v, 1)
       << ",\"freq_mhz\":" << json_num(t.freq_mhz, 3)
       << ",\"aux\":\"" << json_escape(t.aux_data) << "\""
-      << ",\"xdata_ids\":\"" << json_escape(t.xdata_ids) << "\"}";
+      << ",\"xdata_ids\":\"" << json_escape(t.xdata_ids) << "\""
+      << ",\"xdata\":";
+    {
+        std::ostringstream xd;
+        xd << "{";
+        bool first = true;
+        for (const auto& b : rs41::parse_xdata(t.aux_data)) {
+            if (!b.has_id) continue;
+            for (const auto& f : rs41::decoded_fields_for_hex(b.hex)) {
+                if (!f.valid) continue;
+                if (!first) xd << ",";
+                first = false;
+                xd << "\"" << json_escape(f.key) << "\":" << json_num(f.value, f.precision);
+            }
+        }
+        xd << "}";
+        o << xd.str();
+    }
+    o << "}";
+    return o.str();
+}
+
+static std::string xdata_fields_json(const std::vector<rs41::Telemetry>& rows) {
+    const auto series = rs41::collect_decoded_series(rows);
+    std::ostringstream o;
+    o << "[";
+    bool first = true;
+    for (const auto& s : series) {
+        if (!first) o << ",";
+        first = false;
+        o << "{\"key\":\"" << json_escape(s.key) << "\""
+          << ",\"id_key\":\"" << json_escape(s.id_key) << "\""
+          << ",\"name\":\"" << json_escape(s.name) << "\""
+          << ",\"unit\":\"" << json_escape(s.unit) << "\""
+          << ",\"id\":\"" << json_escape(rs41::format_id_hex(s.instrument_id)) << "\""
+          << ",\"precision\":" << s.precision
+          << ",\"points\":" << s.values.size() << "}";
+    }
+    o << "]";
     return o.str();
 }
 
@@ -272,6 +310,7 @@ static std::string flight_payload(const std::string& file, const std::vector<rs4
       << ",\"source\":\"" << json_escape(source) << "\""
       << ",\"status\":" << status_from_rows(rows, source, live)
       << ",\"xdata\":" << xdata_latest_json(rows)
+      << ",\"xdata_fields\":" << xdata_fields_json(rows)
       << ",\"points\":[";
     bool first = true;
     // 매우 긴 로그는 샘플링하지 않고 전부 보냄(합성 샘플 ~1500행은 충분).

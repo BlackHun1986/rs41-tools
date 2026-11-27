@@ -173,6 +173,8 @@ def main() -> int:
     ap.add_argument("--height", type=int, default=1100)
     ap.add_argument("--chrome", default=os.environ.get("CHROME", "google-chrome-stable"))
     ap.add_argument("--wait-ms", type=int, default=1500, help="navigate 이후 추가 대기(캔버스 그리기)")
+    ap.add_argument("--selector", help="이 CSS 선택기 요소만 잘라 캡처 (예: #xdata-charts)")
+    ap.add_argument("--pad", type=int, default=16, help="선택기 캡처 여백(px)")
     args = ap.parse_args()
 
     port = 19222
@@ -222,7 +224,49 @@ def main() -> int:
         except TimeoutError:
             pass
         time.sleep(max(args.wait_ms, 0) / 1000.0)
-        result = cdp.call("Page.captureScreenshot", {"format": "png", "fromSurface": True}, timeout=20)
+        clip = None
+        if args.selector:
+            cdp.call("DOM.enable")
+            js = (
+                "(() => { const el = document.querySelector(%s); if (!el) return null; "
+                "el.scrollIntoView({block:'start', inline:'nearest'}); "
+                "const r = el.getBoundingClientRect(); "
+                "return {x:r.x,y:r.y,width:r.width,height:r.height,dpr:window.devicePixelRatio||1}; })()"
+                % (json.dumps(args.selector),)
+            )
+            time.sleep(0.25)
+            ev = cdp.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
+            box = (ev.get("result") or {}).get("value")
+            if not box or not box.get("width"):
+                raise RuntimeError("selector not found or has no size: " + args.selector)
+            # grow viewport if the section is taller than the window
+            need_h = int(box["y"] + box["height"] + args.pad * 2 + 40)
+            need_w = int(max(args.width, box["x"] + box["width"] + args.pad * 2))
+            if need_h > args.height or need_w > args.width:
+                cdp.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    {
+                        "width": max(args.width, need_w),
+                        "height": max(args.height, need_h),
+                        "deviceScaleFactor": 1,
+                        "mobile": False,
+                    },
+                )
+                time.sleep(0.35)
+                ev = cdp.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
+                box = (ev.get("result") or {}).get("value") or box
+            clip = {
+                "x": max(0, box["x"] - args.pad),
+                "y": max(0, box["y"] - args.pad),
+                "width": box["width"] + args.pad * 2,
+                "height": box["height"] + args.pad * 2,
+                "scale": 1,
+            }
+        params = {"format": "png", "fromSurface": True}
+        if clip:
+            params["clip"] = clip
+            params["captureBeyondViewport"] = True
+        result = cdp.call("Page.captureScreenshot", params, timeout=20)
         data = base64.b64decode(result["data"])
         if len(data) < 100 or data[:8] != b"\x89PNG\r\n\x1a\n":
             raise RuntimeError("invalid PNG from Chrome")

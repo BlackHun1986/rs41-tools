@@ -4,7 +4,7 @@ Vaisala **RS41** 라디오존데 로그 분석기와 RTL-SDR 수신 래퍼입니
 
 | 프로그램 | 역할 |
 | --- | --- |
-| `rs41_analyzer` | auto_rx / 일반 CSV 를 읽어 요약 출력, 고도-온도·고도-습도 프로파일(SVG) 저장, XDATA/EG 덤프 |
+| `rs41_analyzer` | auto_rx / 일반 CSV 를 읽어 요약 출력, 고도-온도·고도-습도 프로파일과 XDATA 변환값 그래프(SVG) 저장, XDATA 덤프 |
 | `rs41_receiver` | `rtl_fm` + (선택 `sox`) + `rs41mod` 파이프라인을 실행해 실시간 디코딩. 결과를 분석기가 읽는 CSV 로 저장 |
 | `rs41_receiver_pi` | 라즈베리파이 데몬: IQ 기본, 설정 파일, 일별 CSV, 주파수 스캔, UDP, GPIO LED |
 | `rs41_web` | 파이에서 돌아가는 웹 뷰어. 같은 LAN 의 PC 브라우저에서 `http://<파이IP>:8080` |
@@ -101,8 +101,11 @@ gcc rs41mod.c demod_mod.o bch_ecc_mod.o -lm -o rs41mod
 # 출력 경로, 터미널 ASCII 그래프, 상승/하강 색 구분 끄기
 ./rs41_analyzer samples/sample_generic.csv -o output/profile.svg --show --no-split
 
-# XDATA 프레임별 덤프 (시각, 고도, 기기 ID, 원시 헥스)
+# XDATA 프레임별 덤프 (시각, 고도, 기기 ID, 원시 헥스, 변환 열)
 ./rs41_analyzer samples/sample_autorx.csv --xdata output/xdata_dump.csv
+
+# XDATA 변환값 그래프(*_xdata.svg)는 기본 생성. ASCII 로 한 필드를 보려면:
+./rs41_analyzer samples/sample_eg_flight.csv -o output/profile.svg --xdata-field battery_v
 
 # gnuplot 이 있으면 PNG 도 추가 생성
 ./rs41_analyzer samples/sample_autorx.csv --gnuplot -o output/profile.svg
@@ -192,7 +195,11 @@ RS41 은 프레임의 **0x7E AUX 블록**(위치 0x12B, 가변 길이 + CRC16)�
 | sensor_temp (°C) | 4 | int16 signed / 100. **센서 보드 온도**이지 습도가 아닙니다 |
 | reserved | 2 | 원시 헥스 |
 
-수신기 실시간 줄에 변환값이 나오고, CSV 에는 `eg_count,eg_battery_v,eg_internal_temp_c,eg_voltage_v,eg_sensor_temp_c` 열이 붙습니다. 분석기 요약에는 각 필드의 최소/최대가 나오며, `--xdata` 덤프와 (데이터가 있으면) `*_eg.svg` 그래프(고도–센서온도, 고도–전압)를 만듭니다. 웹 뷰어 XDATA 패널에도 같은 변환이 표시됩니다.
+수신기 실시간 줄에 변환값이 나오고, CSV 에는 `eg_count,eg_battery_v,eg_internal_temp_c,eg_voltage_v,eg_sensor_temp_c` 열이 붙습니다. 분석기 요약에는 각 변환 필드의 최소/최대가 나옵니다.
+
+XDATA 그래프는 기본으로 만들어집니다(변환값이 있는 경우). 제목은 **XDATA (변환값)** 이며, 변환기가 내놓은 각 숫자 필드(배터리, 내부 온도, 전압, 센서 온도)를 **고도**와 **시간**에 대해 다중 패널 SVG(`*_xdata.svg`)로 저장합니다. `--xdata-field battery_v` 처럼 필드 이름을 주면 터미널 ASCII 그래프도 그립니다. `--no-xdata-plot` 으로 SVG 를 끌 수 있습니다. 변환기가 없는 기기 ID 는 `--raw-xdata-plot` 으로 원시 바이트 폴백 그래프를 넣을 수 있고, 변환값이 전혀 없으면 이 폴백이 기본으로 쓰입니다.
+
+웹 뷰어에는 XDATA 그래프 영역이 있습니다. 필드를 고르고 고도/시간 축을 바꾸며, 여러 필드를 작은 그래프 여러 개로 보거나 겹쳐 그릴 수 있습니다. 실시간 갱신(SSE/폴링)을 따릅니다. 최신 블록 텍스트 패널에도 같은 변환이 표시됩니다.
 
 단위 시험:
 
@@ -208,6 +215,7 @@ RS41 은 프레임의 **0x7E AUX 블록**(위치 0x12B, 가변 길이 + CRC16)�
 
 1. `src/xdata.hpp` 의 `rs41::XdataDecoder` 를 상속합니다.
 2. `instrument_id()`, `name()`, `decode(const std::string& hex_block)` 를 구현합니다. `hex_block` 은 ID 바이트를 포함한 한 블록의 헥스입니다.
+   그래프·웹 선택기에 쓰려면 `field_defs()`(이름·단위)와 `fields(hex)`(숫자 값)도 구현합니다. 등록만 하면 분석기/웹이 자동으로 그립니다.
 3. 프로그램 시작 시 `rs41::register_xdata_decoder(...)` 로 등록합니다.
 4. 새 `.cpp` 를 만들었으면 `CMakeLists.txt` 의 `rs41_analyzer` / `rs41_receiver` 소스 목록에 추가합니다.
 
@@ -309,7 +317,7 @@ cmake --build build-aarch64 -j
 
 뷰어에는 **로그인/인증이 없습니다.** 방화면이나 공인 IP 에 포트를 열지 말고, 신뢰할 수 있는 로컬 유선망에서만 쓰세요. `web_bind=0.0.0.0` 이 기본이라 LAN 의 다른 기기도 접속할 수 있습니다.
 
-웹에서 할 수 있는 것: 실시간 상태(일련번호, 주파수, 마지막 프레임, SNR, 위치/고도/PTU), 고도-온도·고도-습도·고도-시간 그래프, 오프라인 궤적 캔버스와 OpenStreetMap 링크, XDATA/EG 패널, 최근 프레임 표, 지난 CSV 선택, CSV 다운로드. 자동 새로고침은 SSE(+폴링 백업)입니다.
+웹에서 할 수 있는 것: 실시간 상태(일련번호, 주파수, 마지막 프레임, SNR, 위치/고도/PTU), 고도-온도·고도-습도·고도-시간 그래프, 오프라인 궤적 캔버스와 OpenStreetMap 링크, **XDATA 변환값 그래프**(필드 선택, 고도/시간, 작은 그래프 여러 개 또는 겹쳐 그리기, 실시간 갱신), XDATA 최신값 패널, 최근 프레임 표, 지난 CSV 선택, CSV 다운로드. 자동 새로고침은 SSE(+폴링 백업)입니다.
 
 ## 시험
 

@@ -106,6 +106,17 @@ int main(int argc, char** argv) {
         }
     }
 
+    {
+        const auto* dec = rs41::XdataRegistry::instance().find(0x4C);
+        if (!dec || dec->field_defs().size() != 4 || dec->field_defs()[0].key != "battery_v" ||
+            dec->field_defs()[2].unit != "V") {
+            std::cerr << "FAIL field_defs()\n";
+            ++fail;
+        } else {
+            std::cout << "  [OK] field_defs() 4 fields\n";
+        }
+    }
+
     for (size_t i = 0; i < rows.size(); ++i) {
         const auto& r = rows[i];
         const auto e = rs41::parse_eg_xdata(r.raw);
@@ -119,6 +130,14 @@ int main(int argc, char** argv) {
         // decoder registry
         const std::string dec = rs41::XdataRegistry::instance().decode_block(0x4C, e.hex);
         ok = ok && dec.find("batt=") != std::string::npos;
+        const auto fs = rs41::decoded_fields_for_hex(e.hex);
+        ok = ok && fs.size() == 4;
+        if (fs.size() == 4) {
+            ok = ok && fs[0].key == "battery_v" && close_to(fs[0].value, r.battery, 1e-9) && fs[0].unit == "V";
+            ok = ok && fs[1].key == "internal_temp_c" && close_to(fs[1].value, r.tint, 1e-9);
+            ok = ok && fs[2].key == "voltage_v" && close_to(fs[2].value, r.volt, 5e-7) && fs[2].valid;
+            ok = ok && fs[3].key == "sensor_temp_c" && close_to(fs[3].value, r.stemp, 1e-9);
+        }
 
         if (!ok) {
             std::cerr << "FAIL row " << (i + 1) << " " << r.raw << "\n";

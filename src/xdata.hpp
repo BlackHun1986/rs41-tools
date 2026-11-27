@@ -90,6 +90,17 @@ inline std::string format_id_hex(uint8_t id) {
 
 // -------------------- 플러그형 변환기 --------------------
 
+// 변환기가 내놓는 숫자 필드. 그래프·요약·웹 선택기에 쓰인다.
+// key 는 안정적인 영문 식별자(battery_v). name/unit 은 표시용.
+struct XdataField {
+    std::string key;
+    std::string name;
+    std::string unit;
+    double value = NAN;
+    bool valid = false;
+    int precision = 3;
+};
+
 class XdataDecoder {
 public:
     virtual ~XdataDecoder() = default;
@@ -99,6 +110,14 @@ public:
     // hex_block 은 ID 바이트를 포함한 한 블록의 헥스 문자열.
     // 사람이 읽을 수 있는 짧은 요약을 반환한다. 실패 시 빈 문자열.
     virtual std::string decode(const std::string& hex_block) const = 0;
+    // 필드 메타데이터(key/name/unit). 샘플 없이도 UI 선택기를 채울 수 있다.
+    virtual std::vector<XdataField> field_defs() const { return {}; }
+    // hex 한 블록에서 변환된 숫자 필드. 변환 실패·해당 없음이면 valid=false 또는 빈 목록.
+    // 그래프는 이 목록을 그대로 그린다. 새 변환기를 등록하면 자동으로 플롯된다.
+    virtual std::vector<XdataField> fields(const std::string& hex_block) const {
+        (void)hex_block;
+        return {};
+    }
 };
 
 // 기본 변환기: 값을 해석하지 않고 원시 헥스와 기기 이름만 돌려준다.
@@ -340,6 +359,28 @@ public:
         if (!e.ok) return {};
         return format_eg_decoded(e);
     }
+    std::vector<XdataField> field_defs() const override {
+        return {
+            {"battery_v", "배터리", "V", NAN, false, 2},
+            {"internal_temp_c", "내부 온도", "°C", NAN, false, 2},
+            {"voltage_v", "전압", "V", NAN, false, 6},
+            {"sensor_temp_c", "센서 온도", "°C", NAN, false, 2},
+        };
+    }
+    std::vector<XdataField> fields(const std::string& hex_block) const override {
+        auto out = field_defs();
+        const EgXdata e = parse_eg_xdata(hex_block);
+        if (!e.ok) return out;
+        auto set = [](XdataField& f, double v) {
+            f.value = v;
+            f.valid = std::isfinite(v);
+        };
+        set(out[0], e.battery_v);
+        set(out[1], e.internal_temp_c);
+        set(out[2], e.voltage_v);
+        set(out[3], e.sensor_temp_c);
+        return out;
+    }
 };
 
 inline bool register_builtin_xdata_decoders() {
@@ -373,12 +414,178 @@ inline void fill_xdata_fields(Telemetry& t) {
     // aux 가 비어 있고 원본 문자열이 다른 필드에 온 경우는 호출 측에서 parse_eg_xdata 를 쓴다.
 }
 
+// 한 비행에서 변환기가 내보낸 숫자 시계열. 분석기 SVG/ASCII 와 웹 API 가 공유한다.
+struct XdataFieldSeries {
+    uint8_t instrument_id = 0;
+    std::string instrument_name;
+    std::string key;       // battery_v
+    std::string id_key;    // 0x4C.battery_v
+    std::string name;
+    std::string unit;
+    int precision = 3;
+    std::vector<double> values;
+    std::vector<double> alts;
+    std::vector<double> times;  // unix seconds, 없으면 NAN
+    std::vector<char> descent;  // 1 이면 버스트 이후
+};
+
+inline bool decoder_has_numeric_fields(uint8_t id) {
+    const XdataDecoder* d = XdataRegistry::instance().find(id);
+    return d && !d->field_defs().empty();
+}
+
+inline std::vector<XdataField> decoded_fields_for_hex(const std::string& hex) {
+    const auto id = parse_instrument_id(hex);
+    if (!id) return {};
+    const XdataDecoder* d = XdataRegistry::instance().find(*id);
+    if (!d) return {};
+    return d->fields(hex);
+}
+
+// 변환기가 없는 ID 전용. 본문 헥스를 바이트(0–255)로 풀어 b00, b01, ... 필드를 만든다.
+inline std::vector<XdataField> raw_byte_fields(const std::string& hex, int max_bytes = 8) {
+    std::vector<XdataField> out;
+    if (hex.size() < 4) return out;
+    size_t pos = 2;  // 기기 ID 다음
+    int idx = 0;
+    while (pos + 1 < hex.size() && idx < max_bytes) {
+        const int hi = hex_nibble(hex[pos]);
+        const int lo = hex_nibble(hex[pos + 1]);
+        if (hi < 0 || lo < 0) break;
+        XdataField f;
+        char key[16];
+        std::snprintf(key, sizeof(key), "b%02d", idx);
+        f.key = key;
+        f.name = std::string("원시 바이트 ") + key;
+        f.unit = "";
+        f.value = static_cast<double>((hi << 4) | lo);
+        f.valid = true;
+        f.precision = 0;
+        out.push_back(std::move(f));
+        pos += 2;
+        ++idx;
+    }
+    return out;
+}
+
+inline size_t burst_index_of(const std::vector<Telemetry>& rows) {
+    size_t ib = 0;
+    double best = -1e99;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (valid_alt(rows[i].alt) && rows[i].alt >= best) {
+            best = rows[i].alt;
+            ib = i;
+        }
+    }
+    return ib;
+}
+
+inline void append_field_point(std::map<std::string, XdataFieldSeries>& m,
+                               std::vector<std::string>& order,
+                               uint8_t id, const std::string& inst_name,
+                               const XdataField& f, const Telemetry& r, size_t i, size_t ib) {
+    if (!f.valid || !std::isfinite(f.value)) return;
+    const std::string ik = format_id_hex(id) + "." + f.key;
+    auto it = m.find(ik);
+    if (it == m.end()) {
+        XdataFieldSeries s;
+        s.instrument_id = id;
+        s.instrument_name = inst_name;
+        s.key = f.key;
+        s.id_key = ik;
+        s.name = f.name;
+        s.unit = f.unit;
+        s.precision = f.precision;
+        m.emplace(ik, std::move(s));
+        order.push_back(ik);
+        it = m.find(ik);
+    }
+    auto& s = it->second;
+    s.values.push_back(f.value);
+    s.alts.push_back(r.alt);
+    const auto ts = parse_iso_unix(r.timestamp);
+    s.times.push_back(ts ? *ts : NAN);
+    s.descent.push_back(i > ib ? 1 : 0);
+}
+
+// 변환기가 내놓은 숫자 필드만 모은다 (기본 그래프).
+inline std::vector<XdataFieldSeries> collect_decoded_series(const std::vector<Telemetry>& rows) {
+    std::map<std::string, XdataFieldSeries> m;
+    std::vector<std::string> order;
+    const size_t ib = burst_index_of(rows);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        for (const auto& b : parse_xdata(r.aux_data)) {
+            if (!b.has_id) continue;
+            for (const auto& f : decoded_fields_for_hex(b.hex)) {
+                append_field_point(m, order, b.id, b.instrument_name, f, r, i, ib);
+            }
+        }
+    }
+    std::vector<XdataFieldSeries> out;
+    out.reserve(order.size());
+    for (const auto& k : order) out.push_back(m[k]);
+    return out;
+}
+
+// 변환기가 없는 ID 의 원시 바이트 시계열 (선택 폴백).
+inline std::vector<XdataFieldSeries> collect_raw_series(const std::vector<Telemetry>& rows,
+                                                        int max_bytes = 8) {
+    std::map<std::string, XdataFieldSeries> m;
+    std::vector<std::string> order;
+    const size_t ib = burst_index_of(rows);
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& r = rows[i];
+        for (const auto& b : parse_xdata(r.aux_data)) {
+            if (!b.has_id) continue;
+            if (decoder_has_numeric_fields(b.id)) continue;
+            const std::string inst = b.instrument_name.empty() ? "unknown" : b.instrument_name;
+            for (const auto& f : raw_byte_fields(b.hex, max_bytes)) {
+                append_field_point(m, order, b.id, inst, f, r, i, ib);
+            }
+        }
+    }
+    std::vector<XdataFieldSeries> out;
+    out.reserve(order.size());
+    for (const auto& k : order) out.push_back(m[k]);
+    return out;
+}
+
+inline const XdataFieldSeries* find_series(const std::vector<XdataFieldSeries>& series,
+                                           const std::string& query) {
+    const std::string q = to_lower(trim(query));
+    if (q.empty()) return nullptr;
+    // 별칭: eg_battery_v -> battery_v, 0x4c.battery_v
+    std::string alias = q;
+    if (alias.rfind("eg_", 0) == 0) alias = alias.substr(3);
+    for (const auto& s : series) {
+        const std::string k = to_lower(s.key);
+        const std::string ik = to_lower(s.id_key);
+        if (q == k || q == ik || alias == k || alias == ik) return &s;
+        if (q == to_lower(s.name)) return &s;
+    }
+    // 부분 일치 (한 건일 때만)
+    const XdataFieldSeries* hit = nullptr;
+    int n = 0;
+    for (const auto& s : series) {
+        const std::string k = to_lower(s.key);
+        const std::string ik = to_lower(s.id_key);
+        if (k.find(alias) != std::string::npos || ik.find(q) != std::string::npos ||
+            to_lower(s.name).find(alias) != std::string::npos) {
+            hit = &s;
+            ++n;
+        }
+    }
+    return n == 1 ? hit : nullptr;
+}
+
 // ---------------------------------------------------------------------------
 // 변환기 추가 방법:
 // 0x4C EG 는 위에 EgXdataDecoder 로 이미 등록되어 있다. 다른 기기도 같은 방식으로 추가한다.
 //
 // 1) 새 클래스에서 XdataDecoder 를 상속한다.
 // 2) instrument_id() / name() / decode() 를 구현한다.
+//    숫자 그래프를 쓰려면 field_defs() 와 fields() 도 구현한다 (name, unit, value).
 // 3) 프로그램 시작 시 등록한다.
 //
 // 예 (아직 등록하지 말 것 — 변환 공식은 사용자가 채운다):

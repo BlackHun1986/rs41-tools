@@ -75,3 +75,22 @@ th { color: var(--muted); font-weight: 700; font-size: 11px; }
 .foot { color: var(--muted); font-size: 11px; padding: 0 18px 20px; }
 a { color: var(--accent); }
 .empty { color: var(--muted); font-size: 13px; padding: 12px 0; }
+
+.xdata-charts { margin-top: 12px; }
+.xdata-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.xdata-head h2 { margin: 0; }
+.xdata-toolbar { display: flex; flex-wrap: wrap; gap: 12px 18px; align-items: center; }
+.xdata-fields { display: flex; flex-wrap: wrap; gap: 8px 14px; }
+.xdata-fields .pick, .xdata-axis label { font-size: 13px; color: #234; cursor: pointer; user-select: none; }
+.xdata-axis { display: flex; gap: 12px; align-items: center; }
+.xdata-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }
+.xdata-grid.overlay { grid-template-columns: 1fr; }
+.xdata-grid .xdata-panel { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px 4px; }
+.xdata-grid .xdata-panel h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: #234; }
+.xdata-grid canvas { width: 100%; height: 220px; display: block; }
+#c-xdata-overlay { width: 100%; height: 280px; display: block; }
+.xdata-grid .empty, .xdata-fields .empty { color: #5c6b7a; font-size: 13px; padding: 12px 0; }
+@media (max-width: 900px) {
+  .xdata-grid { grid-template-columns: 1fr; }
+  .xdata-head { flex-direction: column; }
+}

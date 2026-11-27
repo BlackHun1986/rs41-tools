@@ -53,9 +53,23 @@
           <canvas id="c-map"></canvas>
         </section>
       </div>
+      <section class="card xdata-charts" id="xdata-charts">
+        <div class="xdata-head">
+          <h2>XDATA 그래프</h2>
+          <div class="xdata-toolbar">
+            <div class="xdata-fields" id="xdata-field-picks"></div>
+            <div class="xdata-axis">
+              <label><input type="radio" name="xdata-axis" value="alt" checked> 고도</label>
+              <label><input type="radio" name="xdata-axis" value="time"> 시간</label>
+              <label class="overlay"><input type="checkbox" id="xdata-overlay"> 겹쳐 그리기</label>
+            </div>
+          </div>
+        </div>
+        <div class="xdata-grid" id="xdata-chart-grid"></div>
+      </section>
       <div class="row2">
         <section class="card">
-          <h2>XDATA (기기별 최신 원시 헥스)</h2>
+          <h2>XDATA (변환값 · 최신)</h2>
           <div class="xdata" id="xdata"></div>
         </section>
         <section class="card">

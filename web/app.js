@@ -1,7 +1,7 @@
 
 (function () {
   const $ = (s, r) => (r || document).querySelector(s);
-  const state = { flights: [], current: null, data: null };
+  const state = { flights: [], current: null, data: null, xdataAxis: "alt", xdataOverlay: false, xdataSelected: null, _xdataSig: "" };
 
   function fmt(v, n, u) {
     if (v === null || v === undefined || Number.isNaN(v)) return "—";
@@ -23,7 +23,14 @@
     ctx.fillRect(0, 0, w, h);
     const pad = { l: 48, r: 12, t: 16, b: 32 };
     const iw = w - pad.l - pad.r, ih = h - pad.t - pad.b;
-    const pts = series.filter(p => Number.isFinite(p.x) && Number.isFinite(p.y));
+    const overlay = Array.isArray(series) && series.length && series[0] && Array.isArray(series[0].points);
+    const groupsIn = overlay
+      ? series.map(s => ({
+          pts: (s.points || []).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)),
+          color: s.color, label: s.label
+        }))
+      : [{ pts: series.filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)), color: null, label: "" }];
+    const pts = groupsIn.flatMap(g => g.pts);
     if (!pts.length) {
       ctx.fillStyle = "#5c6b7a";
       ctx.font = "13px sans-serif";
@@ -49,7 +56,9 @@
       const y = sy(yv);
       ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(pad.l + iw, y); ctx.stroke();
       ctx.textAlign = "right"; ctx.textBaseline = "middle";
-      ctx.fillText(yv.toFixed(opts && opts.yInt ? 0 : 1), pad.l - 6, y);
+      const yspan = ymax - ymin;
+      const ydig = opts && opts.yInt ? 0 : (yspan < 0.05 ? 4 : yspan < 0.5 ? 3 : yspan < 5 ? 2 : 1);
+      ctx.fillText(yv.toFixed(ydig), pad.l - 6, y);
     }
     const xt = 5;
     for (let i = 0; i <= xt; i++) {
@@ -66,16 +75,41 @@
     }
     ctx.strokeStyle = "#444";
     ctx.strokeRect(pad.l, pad.t, iw, ih);
-    const colors = opts && opts.colors ? opts.colors : ["#1f4e8c"];
-    const groups = opts && opts.split ? [pts.filter(p => !p.down), pts.filter(p => p.down)] : [pts];
-    groups.forEach((g, gi) => {
-      if (!g.length) return;
-      ctx.beginPath();
-      ctx.strokeStyle = colors[gi] || colors[0];
-      ctx.lineWidth = 2;
-      g.forEach((p, i) => { if (i === 0) ctx.moveTo(sx(p.x), sy(p.y)); else ctx.lineTo(sx(p.x), sy(p.y)); });
-      ctx.stroke();
-    });
+    const colors = opts && opts.colors ? opts.colors : ["#1f4e8c", "#d35400"];
+    if (overlay) {
+      groupsIn.forEach((g) => {
+        if (!g.pts.length) return;
+        ctx.beginPath();
+        ctx.strokeStyle = g.color || colors[0];
+        ctx.lineWidth = 2;
+        g.pts.forEach((p, i) => { if (i === 0) ctx.moveTo(sx(p.x), sy(p.y)); else ctx.lineTo(sx(p.x), sy(p.y)); });
+        ctx.stroke();
+      });
+      if (opts && opts.legend) {
+        let lx = pad.l + 8, ly = pad.t + 12;
+        ctx.font = "11px sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        groupsIn.forEach(g => {
+          if (!g.label) return;
+          ctx.fillStyle = g.color || colors[0];
+          ctx.fillRect(lx, ly - 3, 12, 3);
+          ctx.fillStyle = "#333";
+          ctx.fillText(g.label, lx + 16, ly);
+          lx += ctx.measureText(g.label).width + 36;
+        });
+      }
+    } else {
+      const groups = opts && opts.split ? [pts.filter(p => !p.down), pts.filter(p => p.down)] : [pts];
+      groups.forEach((g, gi) => {
+        if (!g.length) return;
+        ctx.beginPath();
+        ctx.strokeStyle = colors[gi] || colors[0];
+        ctx.lineWidth = 2;
+        g.forEach((p, i) => { if (i === 0) ctx.moveTo(sx(p.x), sy(p.y)); else ctx.lineTo(sx(p.x), sy(p.y)); });
+        ctx.stroke();
+      });
+    }
     ctx.fillStyle = "#333";
     ctx.font = "11px sans-serif";
     ctx.textAlign = "center";
@@ -139,6 +173,98 @@
     return isNaN(t) ? NaN : t / 1000;
   }
 
+
+  function xdataLabel(f) {
+    return f.name + (f.unit ? " (" + f.unit + ")" : "");
+  }
+
+  function renderXdataSection(data) {
+    const fields = data.xdata_fields || [];
+    const sig = fields.map(f => f.key).join(",");
+    if (state._xdataSig !== sig) {
+      state._xdataSig = sig;
+      if (state.xdataSelected == null || ![...state.xdataSelected].some(k => fields.some(f => f.key === k))) {
+        state.xdataSelected = new Set(fields.map(f => f.key));
+      }
+      const box = $("#xdata-field-picks");
+      if (!fields.length) {
+        box.innerHTML = '<span class="empty">변환된 XDATA 필드가 없습니다.</span>';
+      } else {
+        box.innerHTML = fields.map(f => {
+          const on = state.xdataSelected.has(f.key);
+          return '<label class="pick"><input type="checkbox" data-key="' + escapeHtml(f.key) + '"' +
+            (on ? " checked" : "") + "> " + escapeHtml(xdataLabel(f)) + "</label>";
+        }).join("");
+        box.querySelectorAll("input").forEach(inp => {
+          inp.onchange = () => {
+            if (!state.xdataSelected) state.xdataSelected = new Set();
+            if (inp.checked) state.xdataSelected.add(inp.getAttribute("data-key"));
+            else state.xdataSelected.delete(inp.getAttribute("data-key"));
+            if (state.data) drawXdataCharts(state.data);
+          };
+        });
+      }
+    }
+    drawXdataCharts(data);
+  }
+
+  function drawXdataCharts(data) {
+    const fields = data.xdata_fields || [];
+    const pts = data.points || [];
+    const ib = burstIndex(pts);
+    const grid = $("#xdata-chart-grid");
+    if (!fields.length) {
+      grid.innerHTML = '<div class="empty">이 비행에는 변환된 XDATA 값이 없습니다.</div>';
+      return;
+    }
+    const picked = fields.filter(f => !state.xdataSelected || state.xdataSelected.has(f.key));
+    if (!picked.length) {
+      grid.innerHTML = '<div class="empty">그래프에 표시할 필드를 선택하세요.</div>';
+      return;
+    }
+    const vsTime = state.xdataAxis === "time";
+    const colors = ["#1f4e8c", "#c0392b", "#1e8449", "#8e44ad", "#d35400", "#148f77"];
+    const seriesFor = (field) => pts
+      .filter(p => p.xdata && Number.isFinite(p.xdata[field.key]) &&
+        (vsTime ? Number.isFinite(unixOf(p.timestamp)) : Number.isFinite(p.alt)))
+      .map((p, i, arr) => {
+        const idx = pts.indexOf(p);
+        return vsTime
+          ? { x: unixOf(p.timestamp), y: p.xdata[field.key], down: idx > ib }
+          : { x: p.xdata[field.key], y: p.alt, down: idx > ib };
+      });
+    if (state.xdataOverlay) {
+      grid.className = "xdata-grid overlay";
+      grid.innerHTML = '<canvas id="c-xdata-overlay"></canvas>';
+      const multi = picked.map((f, i) => ({
+        points: seriesFor(f),
+        color: colors[i % colors.length],
+        label: xdataLabel(f)
+      }));
+      drawChart($("#c-xdata-overlay"), multi, {
+        xlabel: vsTime ? "시각 (UTC)" : "XDATA 변환값",
+        yMin0: !vsTime,
+        xTime: vsTime,
+        overlay: true,
+        legend: true
+      });
+    } else {
+      grid.className = "xdata-grid";
+      grid.innerHTML = picked.map((f, i) =>
+        '<div class="xdata-panel"><h3>' + escapeHtml(xdataLabel(f)) +
+        '</h3><canvas id="c-xdata-' + i + '"></canvas></div>').join("");
+      picked.forEach((f, i) => {
+        drawChart($("#c-xdata-" + i), seriesFor(f), {
+          xlabel: vsTime ? "시각 (UTC)" : xdataLabel(f),
+          yMin0: !vsTime,
+          xTime: vsTime,
+          split: true,
+          colors: [colors[i % colors.length], "#d35400"]
+        });
+      });
+    }
+  }
+
   function render(data) {
     state.data = data;
     const st = data.status || {};
@@ -177,6 +303,7 @@
     drawChart($("#c-hum"), hseries, { xlabel: "상대습도 (%)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"] });
     drawChart($("#c-time"), aseries, { xlabel: "시각 (UTC)", yMin0: true, xTime: true, split: true, colors: ["#1f4e8c", "#d35400"] });
     drawMap($("#c-map"), pts);
+    renderXdataSection(data);
 
     const xd = data.xdata || [];
     const box = $("#xdata");
@@ -265,6 +392,19 @@
     }
     setInterval(() => { loadFlight(state.current); refreshList(); }, 4000);
   }
+
+  document.querySelectorAll('input[name="xdata-axis"]').forEach(r => {
+    r.addEventListener("change", () => {
+      if (!r.checked) return;
+      state.xdataAxis = r.value;
+      if (state.data) drawXdataCharts(state.data);
+    });
+  });
+  const ov = $("#xdata-overlay");
+  if (ov) ov.addEventListener("change", () => {
+    state.xdataOverlay = ov.checked;
+    if (state.data) drawXdataCharts(state.data);
+  });
 
   window.addEventListener("resize", () => { if (state.data) render(state.data); });
   boot();
