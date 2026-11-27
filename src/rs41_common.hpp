@@ -1,0 +1,442 @@
+#pragma once
+
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _USE_MATH_DEFINES
+#define _USE_MATH_DEFINES
+#endif
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+
+// RS41 공통 유틸리티: 텔레메트리 구조, auto_rx CSV, 평탄 JSON 파서, 거리 계산.
+// 식별자는 영어, 주석/메시지는 한국어.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <cctype>
+#include <cstdint>
+#include <iomanip>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace rs41 {
+
+// projecthorus/radiosonde_auto_rx auto_rx/autorx/logger.py LOG_HEADER (현재 master)
+// timestamp,serial,frame,lat,lon,alt,vel_v,vel_h,heading,temp,humidity,pressure,type,freq_mhz,snr,f_error_hz,sats,batt_v,burst_timer,aux_data
+// 구형 로그는 pressure 열이 없고 19열이다. aux_data 는 rs41mod JSON 의 "aux" 필드(헥스, 여러 블록은 # 구분).
+inline constexpr const char* CSV_HEADER =
+    "timestamp,serial,frame,lat,lon,alt,vel_v,vel_h,heading,temp,humidity,pressure,"
+    "type,freq_mhz,snr,f_error_hz,sats,batt_v,burst_timer,aux_data";
+
+// auto_rx 호환 20열 뒤에 붙이는 선택 열. 분석기는 헤더가 있으면 읽고, 없어도 aux_data 에서 ID 를 추출한다.
+inline constexpr const char* CSV_EXTRA_XDATA_IDS = "xdata_ids";
+
+struct Telemetry {
+    std::string timestamp;
+    std::string serial;
+    int frame = -1;
+    double lat = NAN;
+    double lon = NAN;
+    double alt = NAN;
+    double vel_v = NAN;
+    double vel_h = NAN;
+    double heading = NAN;
+    double temp = NAN;
+    double humidity = NAN;
+    double pressure = NAN;
+    std::string type;
+    double freq_mhz = NAN;
+    double snr = NAN;
+    int f_error_hz = 0;
+    int sats = -1;
+    double batt_v = NAN;
+    std::string burst_timer;  // HH:MM:SS 또는 빈 문자열
+    int bt_seconds = -1;
+    std::string aux_data;     // auto_rx 호환 원시 헥스(# 구분)
+    std::string xdata_ids;    // 예: 0x01,0x05
+};
+
+inline std::string trim(std::string s) {
+    auto not_space = [](unsigned char c) { return !std::isspace(c); };
+    s.erase(s.begin(), std::find_if(s.begin(), s.end(), not_space));
+    s.erase(std::find_if(s.rbegin(), s.rend(), not_space).base(), s.end());
+    return s;
+}
+
+inline std::string to_lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+inline std::string replace_chars(std::string s, char from, char to) {
+    for (char& c : s) {
+        if (c == from) c = to;
+    }
+    return s;
+}
+
+// auto_rx 센티널: 온도 -273, 습도 -1, 기압 -1, SNR -99, 위성 -1, 배터리 -1, 버스트 타이머 -1/65535
+inline bool valid_temp(double t) { return std::isfinite(t) && t > -270.0 && t < 80.0; }
+inline bool valid_humidity(double h) { return std::isfinite(h) && h >= 0.0 && h <= 105.0; }
+inline bool valid_pressure(double p) { return std::isfinite(p) && p > 0.0 && p < 1100.0; }
+inline bool valid_alt(double a) { return std::isfinite(a) && a > -500.0 && a < 80000.0; }
+inline bool valid_lat(double v) { return std::isfinite(v) && v >= -90.0 && v <= 90.0; }
+inline bool valid_lon(double v) { return std::isfinite(v) && v >= -180.0 && v <= 180.0; }
+inline bool valid_snr(double v) { return std::isfinite(v) && v > -90.0; }
+inline bool valid_batt(double v) { return std::isfinite(v) && v >= 0.0 && v < 30.0; }
+inline bool valid_sats(int v) { return v >= 0 && v <= 32; }
+inline bool valid_vel(double v) { return std::isfinite(v) && std::fabs(v) < 500.0; }
+inline bool valid_heading(double v) { return std::isfinite(v) && v >= 0.0 && v <= 360.0; }
+inline bool valid_freq_mhz(double v) { return std::isfinite(v) && v >= 400.0 && v <= 406.0; }
+
+inline bool looks_sentinel_number(double v, const std::string& kind) {
+    if (!std::isfinite(v)) return true;
+    if (kind == "temp") return v <= -270.0;
+    if (kind == "humidity" || kind == "pressure" || kind == "batt") return v < 0.0;
+    if (kind == "snr") return v <= -90.0;
+    if (kind == "sats") return v < 0.0;
+    return false;
+}
+
+inline std::optional<double> parse_double(const std::string& raw) {
+    const std::string s = trim(raw);
+    if (s.empty() || s == "NaN" || s == "nan" || s == "NULL" || s == "null" || s == "-") {
+        return std::nullopt;
+    }
+    try {
+        size_t idx = 0;
+        double v = std::stod(s, &idx);
+        if (idx == 0) return std::nullopt;
+        return v;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+inline std::optional<int> parse_int(const std::string& raw) {
+    auto d = parse_double(raw);
+    if (!d) return std::nullopt;
+    return static_cast<int>(std::lround(*d));
+}
+
+inline void apply_sentinel_fields(Telemetry& t) {
+    if (!valid_temp(t.temp)) t.temp = NAN;
+    if (!valid_humidity(t.humidity)) t.humidity = NAN;
+    if (!valid_pressure(t.pressure)) t.pressure = NAN;
+    if (!valid_alt(t.alt)) t.alt = NAN;
+    if (!valid_lat(t.lat)) t.lat = NAN;
+    if (!valid_lon(t.lon)) t.lon = NAN;
+    if (!valid_snr(t.snr)) t.snr = NAN;
+    if (!valid_batt(t.batt_v)) t.batt_v = NAN;
+    if (!valid_vel(t.vel_v)) t.vel_v = NAN;
+    if (!valid_vel(t.vel_h)) t.vel_h = NAN;
+    if (!valid_heading(t.heading)) t.heading = NAN;
+    if (!valid_sats(t.sats)) t.sats = -1;
+}
+
+// 위도/경도 사이 대권 거리 (m). 지구 반지름 6371 km.
+inline double haversine_m(double lat1, double lon1, double lat2, double lon2) {
+    constexpr double R = 6371000.0;
+    const double p1 = lat1 * M_PI / 180.0;
+    const double p2 = lat2 * M_PI / 180.0;
+    const double dp = (lat2 - lat1) * M_PI / 180.0;
+    const double dl = (lon2 - lon1) * M_PI / 180.0;
+    const double a = std::sin(dp / 2) * std::sin(dp / 2) +
+                     std::cos(p1) * std::cos(p2) * std::sin(dl / 2) * std::sin(dl / 2);
+    return 2.0 * R * std::atan2(std::sqrt(a), std::sqrt(std::max(0.0, 1.0 - a)));
+}
+
+// ISO-8601 (예: 2020-06-07T11:49:45.001Z) 을 UTC 유닉스 초로. 실패 시 nullopt.
+inline std::optional<double> parse_iso_unix(const std::string& ts) {
+    const std::string s = trim(ts);
+    if (s.size() < 19) return std::nullopt;
+    int Y = 0, M = 0, D = 0, h = 0, m = 0;
+    double sec = 0.0;
+    // YYYY-MM-DDTHH:MM:SS
+    if (std::sscanf(s.c_str(), "%d-%d-%dT%d:%d:%lf", &Y, &M, &D, &h, &m, &sec) < 6 &&
+        std::sscanf(s.c_str(), "%d-%d-%d %d:%d:%lf", &Y, &M, &D, &h, &m, &sec) < 6) {
+        return std::nullopt;
+    }
+    if (Y < 1970 || M < 1 || M > 12 || D < 1 || D > 31) return std::nullopt;
+    std::tm tm{};
+    tm.tm_year = Y - 1900;
+    tm.tm_mon = M - 1;
+    tm.tm_mday = D;
+    tm.tm_hour = h;
+    tm.tm_min = m;
+    tm.tm_sec = static_cast<int>(sec);
+#ifdef _WIN32
+    time_t t = _mkgmtime(&tm);
+#else
+    time_t t = timegm(&tm);
+#endif
+    if (t == static_cast<time_t>(-1)) return std::nullopt;
+    const double frac = sec - std::floor(sec);
+    return static_cast<double>(t) + frac;
+}
+
+inline std::string format_duration(double seconds) {
+    if (!std::isfinite(seconds) || seconds < 0) return "-";
+    const int total = static_cast<int>(std::lround(seconds));
+    const int h = total / 3600;
+    const int m = (total % 3600) / 60;
+    const int s = total % 60;
+    std::ostringstream oss;
+    if (h > 0) oss << h << "시간 ";
+    if (h > 0 || m > 0) oss << m << "분 ";
+    oss << s << "초";
+    return oss.str();
+}
+
+inline std::string format_burst_timer(int bt_seconds) {
+    if (bt_seconds < 0 || bt_seconds == 65535) return "";
+    const int h = bt_seconds / 3600;
+    const int m = (bt_seconds % 3600) / 60;
+    const int s = bt_seconds % 60;
+    std::ostringstream oss;
+    oss << std::setfill('0') << std::setw(2) << h << ":"
+        << std::setw(2) << m << ":" << std::setw(2) << s;
+    return oss.str();
+}
+
+inline std::string csv_escape(const std::string& s) {
+    if (s.find_first_of(",\"\n\r") == std::string::npos) return s;
+    std::string out = "\"";
+    for (char c : s) {
+        if (c == '"') out += "\"\"";
+        else out += c;
+    }
+    out += "\"";
+    return out;
+}
+
+inline std::string fmt_num(double v, int prec, const char* invalid = "") {
+    if (!std::isfinite(v)) return invalid;
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(prec) << v;
+    return oss.str();
+}
+
+inline std::string telemetry_to_csv_line(const Telemetry& t, bool extra_xdata_ids = true) {
+    std::ostringstream oss;
+    oss << csv_escape(t.timestamp) << ","
+        << csv_escape(t.serial) << ","
+        << t.frame << ","
+        << fmt_num(t.lat, 5, "") << ","
+        << fmt_num(t.lon, 5, "") << ","
+        << fmt_num(t.alt, 1, "") << ","
+        << fmt_num(valid_vel(t.vel_v) ? t.vel_v : NAN, 1, "") << ","
+        << fmt_num(valid_vel(t.vel_h) ? t.vel_h : NAN, 1, "") << ","
+        << fmt_num(valid_heading(t.heading) ? t.heading : NAN, 1, "") << ","
+        << (valid_temp(t.temp) ? fmt_num(t.temp, 1) : "-273.0") << ","
+        << (valid_humidity(t.humidity) ? fmt_num(t.humidity, 1) : "-1.0") << ","
+        << (valid_pressure(t.pressure) ? fmt_num(t.pressure, 1) : "-1.0") << ","
+        << csv_escape(t.type.empty() ? "RS41" : t.type) << ","
+        << fmt_num(t.freq_mhz, 3, "") << ","
+        << (valid_snr(t.snr) ? fmt_num(t.snr, 1) : "-99.0") << ","
+        << t.f_error_hz << ","
+        << (valid_sats(t.sats) ? std::to_string(t.sats) : "-1") << ","
+        << (valid_batt(t.batt_v) ? fmt_num(t.batt_v, 1) : "-1") << ","
+        << csv_escape(t.burst_timer) << ","
+        << csv_escape(t.aux_data);
+    if (extra_xdata_ids) {
+        oss << "," << csv_escape(t.xdata_ids);
+    }
+    oss << "\n";
+    return oss.str();
+}
+
+inline std::string csv_header_line(bool extra_xdata_ids = true) {
+    std::string h = CSV_HEADER;
+    if (extra_xdata_ids) {
+        h += ",";
+        h += CSV_EXTRA_XDATA_IDS;
+    }
+    h += "\n";
+    return h;
+}
+
+// 간단한 CSV 한 줄 분리(큰따옴표 지원).
+inline std::vector<std::string> split_csv_line(const std::string& line) {
+    std::vector<std::string> cols;
+    std::string cur;
+    bool in_quotes = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (in_quotes) {
+            if (c == '"') {
+                if (i + 1 < line.size() && line[i + 1] == '"') {
+                    cur.push_back('"');
+                    ++i;
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push_back(c);
+            }
+        } else {
+            if (c == '"') in_quotes = true;
+            else if (c == ',') {
+                cols.push_back(cur);
+                cur.clear();
+            } else if (c != '\r') {
+                cur.push_back(c);
+            }
+        }
+    }
+    cols.push_back(cur);
+    return cols;
+}
+
+inline bool looks_iso_timestamp(const std::string& s) {
+    // 2020-06-07T11:49:45.001Z 또는 2020-06-07 11:49:45
+    if (s.size() < 19) return false;
+    return std::isdigit(static_cast<unsigned char>(s[0])) && s[4] == '-' && s[7] == '-' &&
+           (s[10] == 'T' || s[10] == ' ');
+}
+
+// -------------------- 평탄 JSON 한 줄 파서 (rs41mod --json 출력용) --------------------
+// 외부 라이브러리 없이 "key": value 형태만 처리한다.
+
+inline void skip_ws(const std::string& s, size_t& i) {
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+}
+
+inline bool json_locate_key(const std::string& s, const std::string& key, size_t& value_pos) {
+    const std::string pat = "\"" + key + "\"";
+    size_t pos = 0;
+    while (true) {
+        pos = s.find(pat, pos);
+        if (pos == std::string::npos) return false;
+        size_t i = pos + pat.size();
+        skip_ws(s, i);
+        if (i < s.size() && s[i] == ':') {
+            ++i;
+            skip_ws(s, i);
+            value_pos = i;
+            return true;
+        }
+        pos += 1;
+    }
+}
+
+inline bool json_get_string(const std::string& s, const std::string& key, std::string& out) {
+    size_t i = 0;
+    if (!json_locate_key(s, key, i)) return false;
+    if (i >= s.size() || s[i] != '"') return false;
+    ++i;
+    std::string acc;
+    while (i < s.size()) {
+        const char c = s[i++];
+        if (c == '"') {
+            out = acc;
+            return true;
+        }
+        if (c == '\\' && i < s.size()) {
+            const char n = s[i++];
+            if (n == 'n') acc.push_back('\n');
+            else if (n == 't') acc.push_back('\t');
+            else if (n == 'r') acc.push_back('\r');
+            else acc.push_back(n);
+        } else {
+            acc.push_back(c);
+        }
+    }
+    return false;
+}
+
+inline bool json_get_number(const std::string& s, const std::string& key, double& out) {
+    size_t i = 0;
+    if (!json_locate_key(s, key, i)) return false;
+    if (i < s.size() && (s.compare(i, 4, "null") == 0)) return false;
+    size_t idx = 0;
+    try {
+        out = std::stod(s.substr(i), &idx);
+        return idx > 0;
+    } catch (...) {
+        return false;
+    }
+}
+
+inline bool json_get_int(const std::string& s, const std::string& key, int& out) {
+    double d = 0;
+    if (!json_get_number(s, key, d)) return false;
+    out = static_cast<int>(std::lround(d));
+    return true;
+}
+
+inline bool json_get_bool(const std::string& s, const std::string& key, bool& out) {
+    size_t i = 0;
+    if (!json_locate_key(s, key, i)) return false;
+    if (s.compare(i, 4, "true") == 0) {
+        out = true;
+        return true;
+    }
+    if (s.compare(i, 5, "false") == 0) {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+// rs41mod --json 한 줄을 Telemetry 로 변환.
+// 출처: rs1729/RS demod/mod/rs41mod.c (fprintf "type","frame","id","datetime",...,"aux")
+// freq 필드는 kHz. auto_rx CSV 의 freq_mhz 로 나눈다.
+inline bool telemetry_from_rs41mod_json(const std::string& line, Telemetry& t) {
+    const std::string s = trim(line);
+    if (s.empty() || s[0] != '{') return false;
+
+    t = Telemetry{};
+    json_get_string(s, "id", t.serial);
+    json_get_string(s, "datetime", t.timestamp);
+    json_get_int(s, "frame", t.frame);
+    json_get_number(s, "lat", t.lat);
+    json_get_number(s, "lon", t.lon);
+    json_get_number(s, "alt", t.alt);
+    json_get_number(s, "vel_v", t.vel_v);
+    json_get_number(s, "vel_h", t.vel_h);
+    json_get_number(s, "heading", t.heading);
+    json_get_number(s, "temp", t.temp);
+    json_get_number(s, "humidity", t.humidity);
+    json_get_number(s, "pressure", t.pressure);
+    if (!json_get_string(s, "subtype", t.type)) {
+        json_get_string(s, "type", t.type);
+    }
+    json_get_number(s, "snr", t.snr);
+    json_get_int(s, "sats", t.sats);
+    json_get_number(s, "batt", t.batt_v);
+
+    int f_err = 0;
+    if (json_get_int(s, "f_error", f_err) || json_get_int(s, "f_error_hz", f_err)) {
+        t.f_error_hz = f_err;
+    }
+
+    double freq = NAN;
+    if (json_get_number(s, "tx_frequency", freq) || json_get_number(s, "freq", freq)) {
+        if (freq > 10000.0) t.freq_mhz = freq / 1000.0;  // kHz -> MHz (rs41mod 는 kHz)
+        else t.freq_mhz = freq;
+    }
+
+    int bt = -1;
+    if (json_get_int(s, "bt", bt)) {
+        t.bt_seconds = bt;
+        t.burst_timer = format_burst_timer(bt);
+    }
+
+    json_get_string(s, "aux", t.aux_data);
+    t.aux_data = trim(t.aux_data);
+    if (t.aux_data == "-1" || t.aux_data == "-") t.aux_data.clear();
+
+    apply_sentinel_fields(t);
+    return !t.serial.empty() || t.frame >= 0;
+}
+
+}  // namespace rs41

@@ -1,0 +1,11 @@
+# SYNTHETIC XDATA blocks (hex). Not from a real instrument.
+# Format: first byte = instrument ID. Multiple blocks joined with '#'.
+# 0x01 EN-SCI ECC Ozonesonde (16 hex chars) example layout from SondeHub wiki:
+#   01010349FDC54296  -> ID=1, No=1, Icell=0.841uA, Tpump=-5.71C, Ipump=66mA, Vbat=15.0V
+01010349FDC54296
+# 0x05 Vaisala OIF411 measurement (20 hex chars) wiki sample:
+050108CA186A0750B637
+# Two blocks in one aux field (rs41mod / auto_rx style):
+01010349FDC54296#050108CA186A0750B637
+# 0x08 CFH (synthetic 24 hex chars, conversion TBD):
+0801123456789ABCDEFF001122

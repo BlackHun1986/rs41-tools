@@ -1,0 +1,262 @@
+#pragma once
+
+// RS41 XDATA(보조 센서, 프레임 블록 0x7E) 파서와 플러그형 변환기 인터페이스.
+//
+// 출처 (rs1729/RS demod/mod/rs41mod.c):
+//   - 프레임 위치 0x12B 의 패킷 타입 0x7E (pck_AUX), 가변 길이 + CRC16
+//   - 여러 0x7E 블록을 이어 붙이고, 페이로드를 ASCII 헥스로 모아 xdata 문자열을 만든다
+//   - 블록 사이 구분자는 '#' (예: "01010349FDC54296#050108CA186A0750B637")
+//   - --json 출력의 "aux" 필드가 이 문자열이다. -vx / --aux 는 터미널에 디코드 요약을 인쇄
+//   - rs41mod 가 인식하는 예시 ID: 0x01 ECC 오존존데, 0x05 Vaisala OIF411, 0x08 CFH
+//
+// 이 도구는 원시 헥스와 기기 ID 를 추출/표시/저장한다.
+// 값 변환(부분압, 유량 등) 파서는 아직 없다(TBD). 아래 XdataDecoder 를 구현해 등록하면 된다.
+
+#include "rs41_common.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace rs41 {
+
+struct XdataBlock {
+    bool has_id = false;
+    uint8_t id = 0;
+    std::string hex;              // 한 블록의 원시 헥스(구분자 없음)
+    std::string instrument_name;  // 알려진 기기 이름 또는 "unknown"
+    std::string decoded;          // 변환기 결과. 없으면 원시 헥스
+};
+
+// NOAA XDATA Instrument ID Allocation / SondeHub / rs41mod 주석 기준. 식별만 하고 값은 변환하지 않는다.
+inline const char* instrument_name_for_id(uint8_t id) {
+    switch (id) {
+        case 0x01:
+        case 0x02:
+        case 0x03:
+        case 0x06:
+        case 0x07:
+            return "EN-SCI ECC Ozonesonde";
+        case 0x04:
+            return "Wendell OIF411";
+        case 0x05:
+            return "Vaisala OIF411";
+        case 0x08:
+            return "CFH (Cryogenic Frost Point Hygrometer)";
+        default:
+            return "unknown";
+    }
+}
+
+inline int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+inline bool is_hex_string(const std::string& s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (hex_nibble(c) < 0) return false;
+    }
+    return true;
+}
+
+inline std::optional<uint8_t> parse_instrument_id(const std::string& hex) {
+    if (hex.size() < 2) return std::nullopt;
+    const int hi = hex_nibble(hex[0]);
+    const int lo = hex_nibble(hex[1]);
+    if (hi < 0 || lo < 0) return std::nullopt;
+    return static_cast<uint8_t>((hi << 4) | lo);
+}
+
+inline std::string format_id_hex(uint8_t id) {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << std::uppercase << std::setw(2) << std::setfill('0')
+        << static_cast<int>(id);
+    return oss.str();
+}
+
+// -------------------- 플러그형 변환기 --------------------
+
+class XdataDecoder {
+public:
+    virtual ~XdataDecoder() = default;
+    // 이 변환기가 담당하는 기기 ID (한 변환기 = 한 ID).
+    virtual uint8_t instrument_id() const = 0;
+    virtual const char* name() const = 0;
+    // hex_block 은 ID 바이트를 포함한 한 블록의 헥스 문자열.
+    // 사람이 읽을 수 있는 짧은 요약을 반환한다. 실패 시 빈 문자열.
+    virtual std::string decode(const std::string& hex_block) const = 0;
+};
+
+// 기본 변환기: 값을 해석하지 않고 원시 헥스와 기기 이름만 돌려준다.
+// 등록되지 않은 ID 에도 이 구현이 사용된다(레지스트리의 fallback).
+class RawHexDecoder : public XdataDecoder {
+public:
+    explicit RawHexDecoder(uint8_t id = 0) : id_(id) {}
+
+    uint8_t instrument_id() const override { return id_; }
+
+    const char* name() const override { return instrument_name_for_id(id_); }
+
+    std::string decode(const std::string& hex_block) const override {
+        std::ostringstream oss;
+        oss << "raw=" << hex_block;
+        return oss.str();
+    }
+
+private:
+    uint8_t id_;
+};
+
+class XdataRegistry {
+public:
+    static XdataRegistry& instance() {
+        static XdataRegistry reg;
+        return reg;
+    }
+
+    void add(std::unique_ptr<XdataDecoder> decoder) {
+        if (!decoder) return;
+        const uint8_t id = decoder->instrument_id();
+        decoders_[id] = std::move(decoder);
+    }
+
+    const XdataDecoder* find(uint8_t id) const {
+        auto it = decoders_.find(id);
+        if (it == decoders_.end()) return nullptr;
+        return it->second.get();
+    }
+
+    // 사용자 변환기가 있으면 그것을, 없으면 RawHexDecoder 요약을 쓴다.
+    std::string decode_block(uint8_t id, const std::string& hex) const {
+        if (const XdataDecoder* d = find(id)) {
+            std::string s = d->decode(hex);
+            if (!s.empty()) return s;
+        }
+        RawHexDecoder fallback(id);
+        return fallback.decode(hex);
+    }
+
+    bool has_custom_decoder(uint8_t id) const { return find(id) != nullptr; }
+
+private:
+    XdataRegistry() = default;
+    std::map<uint8_t, std::unique_ptr<XdataDecoder>> decoders_;
+};
+
+// 사용자 변환기 등록 매크로(번역 단위에서 한 번 호출).
+// 사용 예는 README 와 파일 하단 주석을 참고.
+inline void register_xdata_decoder(std::unique_ptr<XdataDecoder> decoder) {
+    XdataRegistry::instance().add(std::move(decoder));
+}
+
+inline std::vector<std::string> split_aux_blocks(const std::string& aux_raw) {
+    std::string aux = trim(aux_raw);
+    std::vector<std::string> blocks;
+    if (aux.empty() || aux == "-1" || aux == "-") return blocks;
+
+    std::string cur;
+    for (char c : aux) {
+        if (c == '#') {
+            const std::string t = trim(cur);
+            if (!t.empty()) blocks.push_back(t);
+            cur.clear();
+        } else {
+            cur.push_back(c);
+        }
+    }
+    const std::string t = trim(cur);
+    if (!t.empty()) blocks.push_back(t);
+    return blocks;
+}
+
+inline std::vector<XdataBlock> parse_xdata(const std::string& aux_raw) {
+    std::vector<XdataBlock> out;
+    const auto& reg = XdataRegistry::instance();
+    for (const std::string& hex : split_aux_blocks(aux_raw)) {
+        XdataBlock b;
+        b.hex = hex;
+        if (auto id = parse_instrument_id(hex)) {
+            b.has_id = true;
+            b.id = *id;
+            b.instrument_name = instrument_name_for_id(*id);
+            if (const XdataDecoder* d = reg.find(*id)) {
+                b.instrument_name = d->name();
+            }
+            b.decoded = reg.decode_block(*id, hex);
+        } else {
+            b.instrument_name = "unknown";
+            b.decoded = "raw=" + hex;
+        }
+        out.push_back(std::move(b));
+    }
+    return out;
+}
+
+inline std::string xdata_ids_column(const std::vector<XdataBlock>& blocks) {
+    std::ostringstream oss;
+    bool first = true;
+    for (const auto& b : blocks) {
+        if (!b.has_id) continue;
+        if (!first) oss << ",";
+        first = false;
+        oss << format_id_hex(b.id);
+    }
+    return oss.str();
+}
+
+inline std::string format_xdata_live(const std::vector<XdataBlock>& blocks) {
+    if (blocks.empty()) return "";
+    std::ostringstream oss;
+    oss << "XDATA";
+    for (const auto& b : blocks) {
+        oss << " [";
+        if (b.has_id) oss << format_id_hex(b.id);
+        else oss << "ID?";
+        oss << " " << b.instrument_name << " " << b.decoded << "]";
+    }
+    return oss.str();
+}
+
+inline void fill_xdata_fields(Telemetry& t) {
+    const auto blocks = parse_xdata(t.aux_data);
+    t.xdata_ids = xdata_ids_column(blocks);
+}
+
+// ---------------------------------------------------------------------------
+// 변환기 추가 방법 (값은 아직 TBD):
+//
+// 1) 새 클래스에서 XdataDecoder 를 상속한다.
+// 2) instrument_id() / name() / decode() 를 구현한다.
+// 3) 프로그램 시작 시 등록한다.
+//
+// 예 (아직 등록하지 말 것 — 변환 공식은 사용자가 채운다):
+//
+//   class EccOzonesondeDecoder : public rs41::XdataDecoder {
+//   public:
+//       uint8_t instrument_id() const override { return 0x01; }
+//       const char* name() const override { return "EN-SCI ECC Ozonesonde"; }
+//       std::string decode(const std::string& hex) const override {
+//           // hex: ID(2) + 번호(2) + Icell(4) + Tpump(4) + Ipump(2) + Vbat(2)
+//           // 변환 파서 TBD
+//           return {};
+//       }
+//   };
+//
+//   // main() 또는 전용 .cpp 의 정적 초기화:
+//   static const bool kReg = [] {
+//       rs41::register_xdata_decoder(std::make_unique<EccOzonesondeDecoder>());
+//       return true;
+//   }();
+//
+// 새 .cpp 를 만들었으면 CMakeLists.txt 의 해당 실행 파일에 소스를 추가한다.
+// ---------------------------------------------------------------------------
+
+}  // namespace rs41
