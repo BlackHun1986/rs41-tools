@@ -610,6 +610,14 @@ inline bool apply_config_kv(Options& opt, const std::string& key0, const std::st
         opt.log_file = val;
         return true;
     }
+    // 웹 뷰어 전용 키. 수신기와 같은 설정 파일을 쓰므로 여기서는 허용(무시)한다.
+    // rs41_web 이 파일을 다시 읽어 web_port / web_bind / web_root / udp_listen_port 를 적용한다.
+    if (key == "web_port" || key == "web-port" ||
+        key == "web_bind" || key == "web-bind" ||
+        key == "web_root" || key == "web-root" ||
+        key == "udp_listen_port" || key == "udp-listen-port") {
+        return true;
+    }
     err = "알 수 없는 설정 키: " + key;
     return false;
 }

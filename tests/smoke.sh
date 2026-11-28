@@ -201,6 +201,23 @@ CONF
   "${PI}" --scan 403.0,403.5,404.0 --iq --dry-run >"${TMP}/pi_scan.txt" 2>&1 || true
   grep -c "403.0" "${TMP}/pi_scan.txt" >/dev/null && grep -q "IQ" "${TMP}/pi_scan.txt" && a=1 || a=0
   check "스캔 dry-run IQ 파이프라인" "${a}"
+  # 예제 설정에는 웹 전용 키(web_port 등)가 들어 있다. 수신기가 거부하면 안 된다.
+  if "${PI}" --config "${ROOT}/raspberrypi/rs41_receiver.conf.example" --log-file "${TMP}/pi_example.log" --output-dir "${TMP}/pi_example_out" --dry-run >"${TMP}/pi_example.txt" 2>&1; then
+    if grep -q "알 수 없는 설정 키" "${TMP}/pi_example.txt"; then a=0; else a=1; fi
+  else
+    a=0
+  fi
+  check "예제 설정 파일(웹 키 포함) dry-run" "${a}"
+  cat > "${TMP}/pi_bad.conf" << CONF
+freq=403.5
+bogus_key=1
+CONF
+  if "${PI}" --config "${TMP}/pi_bad.conf" --dry-run >"${TMP}/pi_bad.txt" 2>&1; then
+    a=0
+  else
+    grep -q "알 수 없는 설정 키: bogus_key" "${TMP}/pi_bad.txt" && a=1 || a=0
+  fi
+  check "알 수 없는 설정 키는 계속 거부" "${a}"
 else
   echo "  (rs41_receiver_pi 없음 — Windows 빌드일 수 있음)"
 fi
