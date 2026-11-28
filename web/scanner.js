@@ -149,8 +149,8 @@
         ctx.fillRect(pad.l + x, y, 1, rowH);
       }
     });
-    ctx.fillStyle = "#9fb0c6"; ctx.font = "11px sans-serif"; ctx.textAlign = "right"; ctx.textBaseline = "top";
-    ctx.fillText("워터폴 (위=최신)", pad.l - 6, 4);
+    ctx.fillStyle = "#9fb0c6"; ctx.font = "11px sans-serif"; ctx.textAlign = "right"; ctx.textBaseline = "bottom";
+    ctx.fillText("워터폴 (위=최신)", pad.l + iw - 4, h - 4);
   }
 
   function renderPeaks() {

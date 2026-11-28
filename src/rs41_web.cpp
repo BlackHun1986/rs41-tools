@@ -760,7 +760,16 @@ int main(int argc, char** argv) {
              "  (UI=" + web_root + ", CSV=" + output_dir + ")");
     log.info("인증이 없습니다. 신뢰할 수 있는 LAN 에서만 사용하세요.");
 
+    // SIGTERM/SIGINT 는 g_stop 만 세운다. listen() 은 stop() 이 불려야 돌아오므로 감시 스레드가 대신 부른다
+    // (이게 없으면 systemctl restart rs41-web 이 TimeoutStopSec 까지 기다린다).
+    std::atomic<bool> listen_done{false};
+    std::thread stop_watch([&] {
+        while (!g_stop && !listen_done) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (g_stop) svr.stop();
+    });
     const bool ok = svr.listen(bind.c_str(), port);
+    listen_done = true;
+    stop_watch.join();
     if (!ok && !g_stop) {
         log.error("HTTP 서버를 시작하지 못했습니다 (" + bind + ":" + std::to_string(port) + ")");
         g_stop = true;

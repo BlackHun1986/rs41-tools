@@ -211,5 +211,10 @@ check "응답 없는 요청 파일은 정리됨" "$a"
 grep -q '^freq=405.300$' "${CONF}" && a=1 || a=0
 check "데몬이 없을 때 설정 파일은 그대로" "$a"
 
+echo "  -- 종료 신호 --"
+kill -TERM "${WEB_PID}" 2>/dev/null
+wait_for "! kill -0 ${WEB_PID} 2>/dev/null" 5 && a=1 || a=0
+check "rs41_web 이 SIGTERM 에 5초 안에 종료 (systemd restart 지연 방지)" "$a"
+
 echo
 if [[ "${fail}" -eq 0 ]]; then echo "스펙트럼 스캐너 시험 통과."; exit 0; else echo "실패한 검사: ${fail}"; exit 1; fi
