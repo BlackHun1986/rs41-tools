@@ -1,5 +1,5 @@
 [Unit]
-Description=RS41 radiosonde receiver (rtl_fm + rs41mod)
+Description=RS41 radiosonde receiver (rtl_fm or airspy_rx + rs41mod)
 After=network-online.target
 Wants=network-online.target
 

@@ -7,9 +7,34 @@ freq=403.5
 # scan_dwell_s=20
 # lock_timeout_s=45
 
+# SDR 백엔드: rtlsdr (기본) | airspy (Airspy R2)
+sdr=rtlsdr
+
+# ppm: rtlsdr 에서는 rtl_fm -p, airspy 에서는 rs41_iqdec 가 소프트웨어로 보정 (+ = SDR 클럭이 빠름).
+#      Airspy R2 는 TCXO 라서 보통 0 으로 충분합니다.
 ppm=0
+# 아래 gain/device 는 RTL-SDR 용 (gain=-1 은 AGC)
 gain=-1
 device=0
+
+# --- Airspy R2 (sdr=airspy 일 때만 사용) ---
+# 샘플율: 2500000 (기본; 제조사는 파이용 실험 모드로 안내) 또는 10000000 (표준, CPU/USB 부담 큼).
+# airspy_rate=2500000
+# 이득 방식: sensitivity (기본, 약한 신호에 유리) | linearity (강한 신호/과부하에 유리) | manual
+# airspy_gain_mode=sensitivity
+# sensitivity/linearity 이득 0..21 (기본 12). 과부하이면 낮추고, 신호가 약하면 올려 보세요.
+# airspy_gain=12
+# manual 일 때: LNA 0..14, MIXER 0..15, VGA 0..15
+# airspy_lna=10
+# airspy_mixer=10
+# airspy_vga=10
+# 바이어스 티 (안테나/LNA 에 DC 전원 공급). 기본 꺼짐. 켜려면 시리얼이 반드시 필요합니다
+# (airspy_rx 가 -b 를 주면 시리얼로 장치를 열기 때문). 시리얼: airspy_info
+# airspy_bias_tee=0
+# airspy_serial=0x0000000000000000
+# 도구 경로 (PATH 에 있으면 생략)
+# airspy_rx=airspy_rx
+# iqdec=rs41_iqdec
 
 # 기본은 IQ (sox 불필요, Pi 에 적합)
 iq=1

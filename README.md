@@ -6,7 +6,8 @@ Vaisala **RS41** 라디오존데 로그 분석기와 RTL-SDR 수신 래퍼입니
 | --- | --- |
 | `rs41_analyzer` | auto_rx / 일반 CSV 를 읽어 요약 출력, 고도-온도·고도-습도 프로파일과 XDATA 변환값 그래프(SVG) 저장, XDATA 덤프 |
 | `rs41_receiver` | `rtl_fm` + (선택 `sox`) + `rs41mod` 파이프라인을 실행해 실시간 디코딩. 결과를 분석기가 읽는 CSV 로 저장 |
-| `rs41_receiver_pi` | 라즈베리파이 데몬: IQ 기본, 설정 파일, 일별 CSV, 주파수 스캔, UDP, GPIO LED |
+| `rs41_receiver_pi` | 라즈베리파이 데몬: IQ 기본, 설정 파일, 일별 CSV, 주파수 스캔, UDP, GPIO LED. SDR 은 RTL-SDR(기본) 또는 **Airspy R2** (`sdr=airspy`) |
+| `rs41_iqdec` | Airspy 의 광대역 IQ(2.5/10 MSPS)를 `rs41mod` 가 받는 약 48 kHz IQ 로 낮추는 데시메이터 (`airspy_rx` 와 `rs41mod` 사이) |
 | `rs41_web` | 파이에서 돌아가는 웹 뷰어. 같은 LAN 의 PC 브라우저에서 `http://<파이IP>:8080` |
 
 두 프로그램은 **같은 auto_rx CSV 형식**으로 연결됩니다. 수신기가 쓴 CSV 를 분석기에 그대로 넣으면 됩니다.
@@ -21,6 +22,7 @@ Vaisala **RS41** 라디오존데 로그 분석기와 RTL-SDR 수신 래퍼입니
 - 수신기(실시간):
   - [rtl-sdr](https://osmocom.org/projects/rtl-sdr/wiki) (`rtl_fm`)
   - [SoX](https://sox.sourceforge.net/) (FM 파이프라인; 없으면 `--iq` 로 전환)
+  - (Airspy R2 를 쓸 때) `airspy_rx` — Debian/Raspberry Pi OS 의 `airspy` 패키지. RTL-SDR 은 필요 없습니다.
   - [rs1729/RS](https://github.com/rs1729/RS) 의 `rs41mod` (디코더). 이 도구는 RS41 디코더를 직접 구현하지 않습니다.
 
 ## 빌드
@@ -252,7 +254,7 @@ Pi 3/4/5, Raspberry Pi OS 64비트(권장) 또는 32비트에서 `rs41_receiver_
 ### 하드웨어
 
 - Raspberry Pi 3/4/5 + Raspberry Pi OS
-- RTL-SDR 동글 (USB)
+- RTL-SDR 동글 (USB) **또는 Airspy R2** (아래 [Airspy R2](#airspy-r2) 절)
 - 400–406 MHz 용 안테나
 - 유선 이더넷 (PC 와 공유기, 또는 PC 와 직접 케이블)
 
@@ -270,7 +272,73 @@ sudo nano /etc/rs41-tools/rs41_receiver.conf   # freq= 를 실제 주파수에 �
 sudo systemctl start rs41-receiver rs41-web
 ```
 
-스크립트가 하는 일: `build-essential cmake git rtl-sdr` 설치, DVB 커널 드라이버 블랙리스트, `rs1729/RS` 에서 `rs41mod` 빌드, 이 저장소 빌드/설치, `rs41` 시스템 사용자, systemd 유닛.
+스크립트가 하는 일: `build-essential cmake git rtl-sdr sox` 설치(Airspy 는 `--sdr airspy`, 아래 절), DVB 커널 드라이버 블랙리스트, `rs1729/RS` 에서 `rs41mod` 빌드, 이 저장소 빌드/설치, `rs41` 시스템 사용자, systemd 유닛.
+
+### Airspy R2
+
+RTL-SDR 대신 **Airspy R2** 로 받을 수 있습니다 (기본값은 계속 RTL-SDR 이라 기존 설정은 그대로 동작합니다).
+
+> **Airspy HF+ 계열(HF+ Discovery, HF+ Dual 등)은 쓸 수 없습니다.** HF+ 는 HF(~31 MHz)와 VHF(60–260 MHz)만 받고, RS41 의 400–406 MHz 는 범위 밖입니다.
+> R2 는 24–1700 MHz 를 받으므로 400 MHz 대를 받을 수 있습니다. (Airspy Mini 는 샘플율이 달라서 이번 버전에서는 지원 값에 넣지 않았습니다.)
+
+**동작 방식**
+
+```
+airspy_rx -r - -f 403.5 -a 2500000 -t 2 -h 12   # int16 IQ, 2.5 MSPS, 표준출력
+  | rs41_iqdec --in-rate 2500000 …               # 이동/ppm 보정 + FIR 데시메이션 → 약 48 kHz float32 IQ
+  | rs41mod --ptu2 --json --IQ 0.0 --lpIQ - 48077 32
+```
+
+`rs41_iqdec` 는 이 저장소에 들어 있는 작은 C++ 도구입니다 (외부 DSP 도구 불필요). 2.5 MSPS 는 52 : 1(= 13×4), 10 MSPS 는 208 : 1(= 52×4)로 낮추고, 그래서 출력율은 정확히 48000 이 아니라 48076.92 Hz 입니다. `rs41mod` 에는 샘플율 `48077` 을 알려 줍니다. `airspy_rx` 는 stderr 로 1초마다 `Streaming at …` 를 찍기 때문에, `rs41_iqdec` 가 `airspy_rx` 를 직접 실행하면서 그 줄만 걸러 내고 **오류(예: 장치 없음)는 그대로 journal 에 전달**합니다.
+
+**설치 (파이)**
+
+```bash
+git clone https://github.com/BlackHun1986/rs41-tools.git
+cd rs41-tools
+sudo bash raspberrypi/install.sh --sdr airspy --enable   # airspy 패키지 + udev 규칙 + 설정 파일에 sdr=airspy
+airspy_info                                              # R2 를 꽂고, 시리얼/펌웨어가 보이면 정상
+sudo nano /etc/rs41-tools/rs41_receiver.conf             # freq= 를 실제 주파수에 맞게
+sudo systemctl start rs41-receiver rs41-web
+journalctl -u rs41-receiver -f
+```
+
+- `--sdr airspy` 는 RTL-SDR 도구/DVB 블랙리스트를 건너뜁니다. 둘 다 쓰려면 `--sdr both`.
+- Debian/Raspberry Pi OS 의 `libairspy0` 패키지가 udev 규칙(`60-libairspy0.rules`: USB `1d50:60a1`, 그룹 `plugdev`)을 설치합니다. 규칙이 없으면 스크립트가 `/etc/udev/rules.d/52-airspy.rules` 를 만들고, `rs41` 사용자는 `plugdev` 그룹입니다. **규칙 적용을 위해 R2 를 한 번 뽑았다 다시 꽂으세요.**
+- 이미 설치했고 설정 파일이 있다면 `sdr=airspy` 한 줄만 넣으면 됩니다 (`install.sh` 가 기존 설정은 덮어쓰지 않습니다).
+
+**설정 (`/etc/rs41-tools/rs41_receiver.conf`)**
+
+```ini
+freq=403.5
+sdr=airspy
+
+# 아래는 모두 기본값입니다. 바꿀 때만 쓰세요.
+airspy_rate=2500000            # 2500000 (권장) 또는 10000000
+airspy_gain_mode=sensitivity   # sensitivity | linearity | manual
+airspy_gain=12                 # 0..21 (sensitivity/linearity)
+# manual 일 때: airspy_lna=0..14  airspy_mixer=0..15  airspy_vga=0..15
+ppm=0                          # Airspy R2 는 0.5 ppm 클럭이라 보통 0
+airspy_bias_tee=0              # 켜기 전에 아래 주의 참고
+# airspy_serial=0x…            # 여러 대일 때 선택, 바이어스 티를 켤 때는 필수
+```
+
+명령줄로 쓰려면:
+
+```bash
+rs41_receiver_pi --freq 403.5 --sdr airspy --output-dir /tmp/rs41 --dry-run   # 실행될 파이프라인만 출력
+rs41_receiver_pi --freq 403.5 --sdr airspy --airspy-gain-mode linearity --airspy-gain 10
+```
+
+옵션: `--sdr`, `--airspy-rate`, `--airspy-gain-mode`, `--airspy-gain`, `--airspy-lna/--airspy-mixer/--airspy-vga`, `--airspy-bias-tee`, `--airspy-serial`, `--airspy-rx`, `--iqdec`. CLI 가 설정 파일보다 우선합니다. `--ppm` 은 Airspy 에서는 `rs41_iqdec` 가 소프트웨어로 보정합니다(`airspy_rx` 에 ppm 옵션이 없음). 양수는 “SDR 클럭이 빠름”입니다.
+
+**알아 둘 점**
+
+- **샘플율**: 제조사는 2.5 MSPS 를 "실험적, 저전력 장치(라즈베리파이 등)용" 으로 안내하고, 10 MSPS 가 표준입니다. 파이에서는 CPU 부담 때문에 기본을 2.5 MSPS 로 했습니다. 파이 4/5 에서 문제가 없으면 `airspy_rate=10000000` 도 시험해 볼 수 있습니다.
+- **이득**: 기본 `sensitivity 12` 는 출발점일 뿐입니다. 발사 지점 근처처럼 신호가 아주 강하거나 FM 방송 등 강한 신호에 과부하가 걸리면 `linearity` 로 바꾸거나 값을 낮추고, 멀리 있는 존데가 약하면 올려 보세요.
+- **바이어스 티**: 안테나 SMA 에 DC 전원을 실어 보내 LNA 에 전원을 공급하는 기능입니다. 기본은 **꺼짐**이며, DC 단락이 되는 안테나에 켜면 위험합니다. `airspy_rx` 는 `-b` 를 주면 내부적으로 시리얼 번호로 장치를 열기 때문에(`-s` 없이는 열기 실패), 설정에서 `airspy_bias_tee=1` 을 쓰려면 `airspy_serial` 이 반드시 필요합니다 (없으면 시작 전에 오류로 알려 줍니다).
+- **주파수 스캔**: `scan=` 을 쓰면 주파수를 바꿀 때마다 `airspy_rx` 를 다시 시작합니다(장치를 다시 여는 시간이 듭니다).
+- 위 파이프라인은 합성 신호와 가짜 `airspy_rx` 로만 시험했고, **실제 Airspy R2 하드웨어에서는 아직 검증되지 않았습니다** (아래 [시험](#시험)).
 
 ### 서비스
 
@@ -331,6 +399,15 @@ bash tests/smoke.sh
 
 스크립트는 합성 샘플로 분석기·JSON 파싱·CSV 왕복·주파수 검증·XDATA 덤프를 확인합니다. 실제 RTL-SDR 과 라디오존데 신호는 필요하지 않습니다.
 
+Airspy 경로 시험 (`tests/test_airspy_pipeline.sh`, `smoke.sh` 가 함께 실행):
+
+```bash
+./build/test_iqdec                       # 데시메이터 단위 시험: 통과대역 이득, 대역 밖 억제(>70 dB), 주파수 이동, 청크 독립성
+RS41MOD=/usr/local/bin/rs41mod bash tests/test_airspy_pipeline.sh
+```
+
+`gen_rs41_iq` 가 만든 합성 RS41 신호(GFSK 4800 baud, int16 IQ, 2.5/10 MSPS, 잡음·간섭·주파수 오프셋·클럭 ppm 오차 포함)를 `rs41_iqdec` → `rs41mod -r` 에 통과시켜 프레임 320 바이트가 그대로 복원되는지 확인하고, 가짜 `airspy_rx`(`tests/fake_airspy_rx.sh`)로 `rs41_receiver_pi --sdr airspy` 의 명령·오류 처리를 확인합니다. `rs41mod` 가 없으면 복호 부분만 건너뜁니다.
+
 ## 법적 안내
 
 기상 라디오존데 텔레메트리(보통 400–406 MHz, 암호화되지 않은 공용 기상 데이터)를 **수신**하는 것은 많은 나라에서 아마추어·연구 목적으로 허용됩니다. 다만 **지역 전파·감청 관련 법령은 직접 확인**해야 합니다. 이 도구는 수신·기록·분석만 하며, 송신하거나 다른 통신을 방해하는 기능은 없습니다.
@@ -341,6 +418,7 @@ bash tests/smoke.sh
 - 온도·습도 값은 디코더가 복원한 것이며, 공식 기상 분석용 보정을 보장하지 않습니다(auto_rx 와 같은 취지).
 - XDATA 중 EG(0x4C) 만 내장 변환기가 있습니다. 다른 기기 값은 원시 헥스로 남습니다.
 - `rs41_web` 은 인증이 없으니 LAN 전용입니다.
+- Airspy R2 경로는 합성 신호로만 시험했습니다. 실제 R2 + 파이에서의 수신 감도, CPU 사용량, USB 안정성(특히 2.5 MSPS 실험 모드)은 현장 확인이 필요합니다. 데스크톱용 `rs41_receiver` 는 아직 RTL-SDR 전용이고, Airspy 는 `rs41_receiver_pi` 에서만 지원합니다.
 - SVG 한글 레이블은 `Malgun Gothic` / `Noto Sans CJK KR` 등이 있는 환경에서 잘 보입니다. 글꼴이 없으면 영문 축 제목은 그대로 읽을 수 있습니다.
 - Windows 에서 실시간 파이프라인은 `cmd.exe` 와 PATH 상의 `rtl_fm`/`sox`/`rs41mod` 가 필요합니다.
 

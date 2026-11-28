@@ -1,19 +1,38 @@
 #!/usr/bin/env bash
 # Raspberry Pi 에 rs41_receiver_pi, rs41_web, rs41mod 을 설치합니다.
-# 사용: sudo bash raspberrypi/install.sh [--enable]
-#   --enable  을 주면 서비스를 enable 만 하고, 설정 확인 전에는 start 하지 않습니다.
+# 사용: sudo bash raspberrypi/install.sh [--enable] [--sdr rtlsdr|airspy|both]
+#   --enable        서비스를 enable 만 하고, 설정 확인 전에는 start 하지 않습니다.
+#   --sdr rtlsdr    (기본) RTL-SDR 도구(rtl-sdr, sox)를 설치합니다. 기존 동작과 같습니다.
+#   --sdr airspy    Airspy R2 용 도구(apt 의 airspy 패키지 = airspy_rx, airspy_info)와 udev 규칙을 설치하고,
+#                   새로 만드는 설정 파일에 sdr=airspy 를 넣습니다.
+#   --sdr both      둘 다 설치 (설정 파일 기본값은 rtlsdr).
 set -euo pipefail
 
 ENABLE=0
-for a in "$@"; do
-  case "$a" in
+SDR=rtlsdr
+while [[ $# -gt 0 ]]; do
+  case "$1" in
     --enable) ENABLE=1 ;;
+    --sdr)
+      shift
+      SDR="${1:-}"
+      ;;
+    --sdr=*) SDR="${1#--sdr=}" ;;
     -h|--help)
-      echo "사용: sudo bash $0 [--enable]"
+      echo "사용: sudo bash $0 [--enable] [--sdr rtlsdr|airspy|both]"
       exit 0
       ;;
+    *)
+      echo "알 수 없는 옵션: $1  (사용: sudo bash $0 [--enable] [--sdr rtlsdr|airspy|both])"
+      exit 2
+      ;;
   esac
+  shift
 done
+case "${SDR}" in
+  rtlsdr|airspy|both) ;;
+  *) echo "--sdr 은 rtlsdr, airspy, both 중 하나여야 합니다 (입력: '${SDR}')"; exit 2 ;;
+esac
 
 if [[ "${EUID}" -ne 0 ]]; then
   echo "root 로 실행해 주세요: sudo bash $0"
@@ -27,9 +46,34 @@ PREFIX="${PREFIX:-/usr/local}"
 echo "== 패키지 설치 =="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq build-essential cmake git rtl-sdr sox pkg-config || \
-  apt-get install -y build-essential cmake git rtl-sdr sox pkg-config
+PKGS="build-essential cmake git pkg-config"
+if [[ "${SDR}" != "airspy" ]]; then PKGS="${PKGS} rtl-sdr sox"; fi
+if [[ "${SDR}" != "rtlsdr" ]]; then PKGS="${PKGS} airspy"; fi
+# shellcheck disable=SC2086
+apt-get install -y -qq ${PKGS} || apt-get install -y ${PKGS}
 
+if [[ "${SDR}" != "rtlsdr" ]]; then
+  echo "== Airspy 도구 확인 =="
+  if command -v airspy_rx >/dev/null 2>&1; then
+    echo "airspy_rx: $(command -v airspy_rx)"
+  else
+    echo "경고: airspy_rx 를 찾을 수 없습니다. apt 의 airspy 패키지를 설치하지 못했다면"
+    echo "      https://github.com/airspy/airspyone_host 를 직접 빌드해 PATH 에 두세요."
+  fi
+  # libairspy0 패키지가 udev 규칙(60-libairspy0.rules: GROUP=plugdev, uaccess)을 설치합니다.
+  # 없으면 같은 내용의 규칙을 직접 만듭니다 (Airspy USB ID 1d50:60a1).
+  if ! ls /usr/lib/udev/rules.d/*airspy*.rules /lib/udev/rules.d/*airspy*.rules /etc/udev/rules.d/*airspy*.rules >/dev/null 2>&1; then
+    cat > /etc/udev/rules.d/52-airspy.rules << 'UDEV'
+SUBSYSTEM=="usb", ATTR{idVendor}=="1d50", ATTR{idProduct}=="60a1", SYMLINK+="airspy-%k", GROUP="plugdev", MODE="0660"
+UDEV
+    echo "작성: /etc/udev/rules.d/52-airspy.rules"
+  fi
+  udevadm control --reload-rules 2>/dev/null || true
+  udevadm trigger --subsystem-match=usb --attr-match=idVendor=1d50 --attr-match=idProduct=60a1 2>/dev/null || true
+  echo "참고: udev 규칙이 적용되려면 Airspy 를 한 번 뽑았다가 다시 꽂아 주세요."
+fi
+
+if [[ "${SDR}" != "airspy" ]]; then
 echo "== RTL-SDR 커널 드라이버 블랙리스트 =="
 BLACKLIST=/etc/modprobe.d/rtl-sdr-blacklist.conf
 if [[ ! -f "${BLACKLIST}" ]]; then
@@ -45,6 +89,7 @@ BL
   rmmod dvb_usb_rtl28xxu rtl2832 dvb_usb_v2 2>/dev/null || true
 else
   echo "이미 있음: ${BLACKLIST}"
+fi
 fi
 
 echo "== rs41mod (rs1729/RS) 빌드 =="
@@ -86,9 +131,15 @@ chmod 0755 /var/log/rs41-tools
 CONF=/etc/rs41-tools/rs41_receiver.conf
 if [[ ! -f "${CONF}" ]]; then
   install -m 0644 "${SCRIPT_DIR}/rs41_receiver.conf.example" "${CONF}"
-  echo "설정 파일 생성: ${CONF}  (주파수를 확인해 주세요)"
+  if [[ "${SDR}" == "airspy" ]]; then
+    sed -i 's/^sdr=.*/sdr=airspy/' "${CONF}"
+  fi
+  echo "설정 파일 생성: ${CONF}  (주파수를 확인해 주세요; sdr=$(sed -n 's/^sdr=//p' "${CONF}" | head -1))"
 else
   echo "기존 설정 유지: ${CONF}"
+  if [[ "${SDR}" != "rtlsdr" ]]; then
+    echo "  → Airspy 를 쓰려면 ${CONF} 에 sdr=airspy 를 넣으세요."
+  fi
 fi
 
 echo "== systemd 유닛 =="
@@ -116,5 +167,6 @@ cat << 'MSG'
 
 IP 확인: hostname -I
 RTL-SDR 확인: rtl_test -t
+Airspy 확인:  airspy_info   (Airspy R2 의 시리얼/펌웨어가 보이면 정상)
 
 MSG

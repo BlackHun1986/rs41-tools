@@ -4,6 +4,7 @@
 // rtl_fm 파이프라인, 프로세스 제어. rs41_receiver / rs41_receiver_pi 가 공유한다.
 // XDATA 처리는 xdata.hpp 와 동일하다.
 
+#include "iq_decimator.hpp"
 #include "rs41_common.hpp"
 #include "xdata.hpp"
 
@@ -285,7 +286,106 @@ struct Options {
     std::string log_file;
     std::string config_path;
     bool daemon = false;
+
+    // --- SDR 백엔드 (기본 rtlsdr: 기존 동작 그대로) ---
+    std::string sdr = "rtlsdr";            // rtlsdr | airspy
+    std::string airspy_rx = "airspy_rx";   // libairspy 의 airspy_rx
+    std::string iqdec = "rs41_iqdec";      // 이 저장소의 데시메이터
+    std::string airspy_serial;             // 예: 0x1234567890ABCDEF (airspy_info 로 확인). 선택, 바이어스 티에는 필수
+    int airspy_rate = 2500000;             // R2: 2500000 | 10000000
+    std::string airspy_gain_mode = "sensitivity";  // sensitivity | linearity | manual
+    int airspy_gain = 12;                  // sensitivity/linearity: 0..21
+    int airspy_lna = 10;                   // manual: 0..14
+    int airspy_mixer = 10;                 // manual: 0..15
+    int airspy_vga = 10;                   // manual: 0..15
+    bool airspy_bias_tee = false;          // 기본 꺼짐 (안테나/LNA 가 DC 를 받는다!)
 };
+
+// Airspy 설정 검증. 문제가 있으면 한국어 메시지를 err 로 돌려준다.
+inline bool validate_sdr_options(const Options& opt, std::string& err) {
+    if (opt.sdr != "rtlsdr" && opt.sdr != "airspy") {
+        err = "sdr 은 rtlsdr 또는 airspy 여야 합니다: " + opt.sdr;
+        return false;
+    }
+    if (opt.sdr != "airspy") return true;
+    if (opt.airspy_rate != 2500000 && opt.airspy_rate != 10000000) {
+        err = "airspy_rate 는 2500000 또는 10000000 (Airspy R2 지원 값) 이어야 합니다.";
+        return false;
+    }
+    const std::string& m = opt.airspy_gain_mode;
+    if (m != "sensitivity" && m != "linearity" && m != "manual") {
+        err = "airspy_gain_mode 는 sensitivity, linearity, manual 중 하나여야 합니다.";
+        return false;
+    }
+    if (opt.airspy_gain < 0 || opt.airspy_gain > 21) {
+        err = "airspy_gain 은 0..21 이어야 합니다.";
+        return false;
+    }
+    if (opt.airspy_lna < 0 || opt.airspy_lna > 14 || opt.airspy_mixer < 0 || opt.airspy_mixer > 15 ||
+        opt.airspy_vga < 0 || opt.airspy_vga > 15) {
+        err = "airspy_lna 0..14, airspy_mixer 0..15, airspy_vga 0..15 범위를 확인하세요.";
+        return false;
+    }
+    // airspy_rx 는 -b 를 주면 내부적으로 시리얼 번호로 장치를 열기 때문에(-s 없으면 시리얼 0),
+    // 바이어스 티를 켜려면 반드시 -s 시리얼이 필요하다 (airspy_rx.c 의 case 'b' 참고).
+    if (opt.airspy_bias_tee && opt.airspy_serial.empty()) {
+        err = "airspy_bias_tee=1 은 airspy_serial 이 필요합니다 (airspy_info 로 시리얼 확인; airspy_rx 의 -b 동작 때문).";
+        return false;
+    }
+    if (!opt.airspy_serial.empty()) {
+        const std::string& s = opt.airspy_serial;
+        const size_t st = (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) ? 2 : 0;
+        bool good = s.size() > st;
+        for (size_t i = st; i < s.size(); ++i)
+            if (!std::isxdigit(static_cast<unsigned char>(s[i]))) good = false;
+        if (!good) {
+            err = "airspy_serial 은 16진수여야 합니다. 예: 0x1234567890ABCDEF";
+            return false;
+        }
+    }
+    return true;
+}
+
+// Airspy 를 쓸 때 rs41mod 에 넘길 샘플율 (rs41_iqdec 의 실제 출력율).
+inline long airspy_decoder_rate(const Options& opt) {
+    return rs41iq::make_plan(opt.airspy_rate).out_rate_int();
+}
+
+// airspy_rx 명령 인자 (실행 파일 이름 제외). 검증된 플래그만 사용:
+//   -r - (stdout) -f MHz -a rate -t 2 (INT16_IQ) [-s serial] [-b 1] -h/-g N | -l/-m/-v
+inline std::vector<std::string> airspy_rx_args(const Options& opt) {
+    std::vector<std::string> a;
+    a.push_back("-r");
+    a.push_back("-");
+    a.push_back("-f");
+    {
+        std::ostringstream f;
+        f << std::fixed << std::setprecision(6) << opt.freq_mhz;
+        a.push_back(f.str());
+    }
+    a.push_back("-a");
+    a.push_back(std::to_string(opt.airspy_rate));
+    a.push_back("-t");
+    a.push_back("2");
+    if (!opt.airspy_serial.empty()) {
+        a.push_back("-s");
+        a.push_back(opt.airspy_serial);
+    }
+    if (opt.airspy_bias_tee) {
+        a.push_back("-b");
+        a.push_back("1");
+    }
+    if (opt.airspy_gain_mode == "manual") {
+        a.push_back("-l"); a.push_back(std::to_string(opt.airspy_lna));
+        a.push_back("-m"); a.push_back(std::to_string(opt.airspy_mixer));
+        a.push_back("-v"); a.push_back(std::to_string(opt.airspy_vga));
+    } else {
+        // 주의: airspy_rx 에서 -h 는 도움말이 아니라 sensitivity gain 이다.
+        a.push_back(opt.airspy_gain_mode == "linearity" ? "-g" : "-h");
+        a.push_back(std::to_string(opt.airspy_gain));
+    }
+    return a;
+}
 
 inline std::string decoder_args(const Options& opt) {
     std::string a = "--ptu2 --json";
@@ -307,6 +407,22 @@ inline std::string build_pipeline(const Options& opt, bool sox_available, std::s
     if (!opt.wav_in.empty()) {
         mode_note = "파일 모드 (WAV → rs41mod)";
         return dec + " " + quote_arg(opt.wav_in);
+    }
+
+    if (opt.sdr == "airspy") {
+        // airspy_rx (int16 IQ, 2.5/10 MSPS) → rs41_iqdec (→ ~48 kHz float32 IQ) → rs41mod --IQ
+        // ppm: airspy_rx 에는 주파수 보정 옵션이 없어서 rs41_iqdec 가 소프트웨어로 보정한다.
+        const long sr = airspy_decoder_rate(opt);
+        mode_note = "Airspy IQ 파이프라인 (airspy_rx " + std::to_string(opt.airspy_rate / 1000) +
+                    " kS/s → rs41_iqdec → rs41mod --IQ 0.0 --lpIQ - " + std::to_string(sr) + " 32)";
+        std::string cmd = quote_arg(opt.iqdec) + " --in-rate " + std::to_string(opt.airspy_rate) +
+                          " --in-format s16 --center-mhz " + rs41::fmt_num(opt.freq_mhz, 6) +
+                          " --ppm " + std::to_string(opt.ppm) + " -- " + quote_arg(opt.airspy_rx);
+        for (const auto& x : airspy_rx_args(opt)) cmd += " " + quote_arg(x);
+        if (!opt.raw_iq.empty()) cmd += " | tee " + quote_arg(opt.raw_iq);
+        cmd += " | " + quote_arg(opt.decoder) + " " + decoder_args(opt) + " --IQ 0.0 --lpIQ - " +
+               std::to_string(sr) + " 32";
+        return cmd;
     }
 
     const bool use_iq = opt.iq || opt.no_sox || !sox_available;
@@ -390,6 +506,50 @@ inline bool apply_config_kv(Options& opt, const std::string& key0, const std::st
         opt.sox = val;
         return true;
     }
+    if (key == "sdr") {
+        opt.sdr = rs41::to_lower(val);
+        return true;
+    }
+    if (key == "airspy_rx" || key == "airspy-rx") {
+        opt.airspy_rx = val;
+        return true;
+    }
+    if (key == "iqdec") {
+        opt.iqdec = val;
+        return true;
+    }
+    if (key == "airspy_serial") {
+        opt.airspy_serial = val;
+        return true;
+    }
+    if (key == "airspy_rate") {
+        opt.airspy_rate = std::stoi(val);
+        return true;
+    }
+    if (key == "airspy_gain_mode") {
+        opt.airspy_gain_mode = rs41::to_lower(val);
+        return true;
+    }
+    if (key == "airspy_gain") {
+        opt.airspy_gain = std::stoi(val);
+        return true;
+    }
+    if (key == "airspy_lna") {
+        opt.airspy_lna = std::stoi(val);
+        return true;
+    }
+    if (key == "airspy_mixer") {
+        opt.airspy_mixer = std::stoi(val);
+        return true;
+    }
+    if (key == "airspy_vga") {
+        opt.airspy_vga = std::stoi(val);
+        return true;
+    }
+    if (key == "airspy_bias_tee" || key == "airspy_biast") {
+        opt.airspy_bias_tee = parse_bool(val, false);
+        return true;
+    }
     if (key == "iq") {
         opt.iq = parse_bool(val, true);
         opt.no_sox = opt.iq;
@@ -452,6 +612,24 @@ inline bool apply_config_kv(Options& opt, const std::string& key0, const std::st
     }
     err = "알 수 없는 설정 키: " + key;
     return false;
+}
+
+// SDR 관련 CLI 옵션 처리 (--sdr, --airspy-* ...). 처리했으면 true. next() 는 값 인자를 돌려준다.
+template <typename NextFn>
+inline bool apply_cli_sdr_option(const std::string& a, NextFn next, Options& opt) {
+    if (a == "--sdr") opt.sdr = rs41::to_lower(next());
+    else if (a == "--airspy-rx") opt.airspy_rx = next();
+    else if (a == "--iqdec") opt.iqdec = next();
+    else if (a == "--airspy-serial") opt.airspy_serial = next();
+    else if (a == "--airspy-rate") opt.airspy_rate = std::stoi(next());
+    else if (a == "--airspy-gain-mode") opt.airspy_gain_mode = rs41::to_lower(next());
+    else if (a == "--airspy-gain") opt.airspy_gain = std::stoi(next());
+    else if (a == "--airspy-lna") opt.airspy_lna = std::stoi(next());
+    else if (a == "--airspy-mixer") opt.airspy_mixer = std::stoi(next());
+    else if (a == "--airspy-vga") opt.airspy_vga = std::stoi(next());
+    else if (a == "--airspy-bias-tee") opt.airspy_bias_tee = true;
+    else return false;
+    return true;
 }
 
 inline bool load_config_file(const std::string& path, Options& opt, std::string& err) {

@@ -35,6 +35,9 @@ if(UNIX)
   rs41_link_fs(rs41_receiver_pi)
 endif()
 
+add_executable(rs41_iqdec src/rs41_iqdec.cpp)
+target_include_directories(rs41_iqdec PRIVATE ${RS41_INCLUDE})
+
 add_executable(rs41_web src/rs41_web.cpp)
 target_include_directories(rs41_web PRIVATE ${RS41_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 rs41_link_fs(rs41_web)
@@ -46,7 +49,12 @@ endif()
 add_executable(test_eg_xdata tests/test_eg_xdata.cpp)
 target_include_directories(test_eg_xdata PRIVATE ${RS41_INCLUDE})
 
-set(RS41_INSTALL_TARGETS rs41_analyzer rs41_receiver rs41_web)
+add_executable(test_iqdec tests/test_iqdec.cpp)
+target_include_directories(test_iqdec PRIVATE ${RS41_INCLUDE})
+
+add_executable(gen_rs41_iq tests/gen_rs41_iq.cpp)
+
+set(RS41_INSTALL_TARGETS rs41_analyzer rs41_receiver rs41_web rs41_iqdec)
 if(UNIX)
   list(APPEND RS41_INSTALL_TARGETS rs41_receiver_pi)
 endif()

@@ -41,6 +41,15 @@ static void print_usage(const char* argv0) {
         << "  --device N           장치 번호/시리얼\n"
         << "  --decoder PATH       rs41mod 경로\n"
         << "  --rtl-fm PATH        rtl_fm 경로\n"
+        << "  --sdr rtlsdr|airspy  SDR 백엔드 (기본 rtlsdr). airspy: airspy_rx | rs41_iqdec | rs41mod\n"
+        << "  --airspy-rate HZ     2500000 (기본) 또는 10000000 (Airspy R2)\n"
+        << "  --airspy-gain-mode sensitivity|linearity|manual   (기본 sensitivity)\n"
+        << "  --airspy-gain N      sensitivity/linearity 이득 0..21 (기본 12)\n"
+        << "  --airspy-lna N / --airspy-mixer N / --airspy-vga N   manual 이득 (0..14 / 0..15 / 0..15)\n"
+        << "  --airspy-bias-tee    바이어스 티 켜기 (기본 꺼짐, --airspy-serial 필요)\n"
+        << "  --airspy-serial HEX  장치 시리얼 (airspy_info). 여러 대일 때 선택용\n"
+        << "  --airspy-rx PATH / --iqdec PATH   airspy_rx / rs41_iqdec 경로\n"
+        << "                       (--ppm 은 Airspy 에서는 rs41_iqdec 가 소프트웨어로 보정)\n"
         << "  --iq / --no-sox      IQ 모드 (기본)\n"
         << "  --use-sox            auto_rx 스타일 FM+sox 파이프라인\n"
         << "  --output-dir DIR     CSV 출력 디렉터리 (일별 순환: SERIAL_YYYYMMDD.csv)\n"
@@ -238,6 +247,8 @@ int main(int argc, char** argv) {
             opt.daemon = true;
         } else if (a == "--dry-run") {
             opt.dry_run = true;
+        } else if (rs41rx::apply_cli_sdr_option(a, [&]() { return need(a.c_str()); }, opt)) {
+            // --sdr, --airspy-* 처리됨
         } else {
             std::cerr << "알 수 없는 옵션: " << a << "\n";
             print_usage(argv[0]);
@@ -325,6 +336,8 @@ int main(int argc, char** argv) {
                 merged.daemon = true;
             } else if (a == "--dry-run") {
                 merged.dry_run = true;
+            } else {
+                rs41rx::apply_cli_sdr_option(a, need, merged);
             }
         }
         opt = merged;
@@ -401,6 +414,17 @@ int main(int argc, char** argv) {
 #endif
     const bool have_decoder = decoder_ok || decoder_ok_win;
     const bool have_rtl = rs41rx::file_on_path(opt.rtl_fm) || rs41rx::exists_file(opt.rtl_fm);
+    {
+        std::string verr;
+        if (!rs41rx::validate_sdr_options(opt, verr)) {
+            log.error(verr);
+            return 2;
+        }
+    }
+    const bool use_airspy = opt.sdr == "airspy";
+    const bool have_airspy_tools =
+        (rs41rx::file_on_path(opt.airspy_rx) || rs41rx::exists_file(opt.airspy_rx)) &&
+        (rs41rx::file_on_path(opt.iqdec) || rs41rx::exists_file(opt.iqdec));
 
     if (!opt.wav_in.empty()) {
         if (!rs41rx::exists_file(opt.wav_in)) {
@@ -416,7 +440,13 @@ int main(int argc, char** argv) {
         return run_pipeline_session(opt, h, log, led, false, 0, 0);
     }
 
-    if (!have_rtl && !opt.dry_run) {
+    if (use_airspy && !have_airspy_tools && !opt.dry_run) {
+        log.error("airspy_rx (" + opt.airspy_rx + ") 또는 rs41_iqdec (" + opt.iqdec +
+                  ") 를 찾을 수 없습니다. `sudo apt install airspy` 후 install.sh --sdr airspy 를 확인하세요.");
+        std::cerr << install_hints();
+        return 1;
+    }
+    if (!use_airspy && !have_rtl && !opt.dry_run) {
         log.error("rtl_fm 을 찾을 수 없습니다 (" + opt.rtl_fm + ").");
         std::cerr << install_hints();
         return 1;

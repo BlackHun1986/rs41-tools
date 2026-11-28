@@ -205,6 +205,19 @@ else
   echo "  (rs41_receiver_pi 없음 — Windows 빌드일 수 있음)"
 fi
 
+echo "== Airspy 경로 (합성 신호, 가짜 airspy_rx) =="
+if [[ -x "${BUILD}/rs41_iqdec" && -x "${BUILD}/gen_rs41_iq" ]]; then
+  if BUILD="${BUILD}" bash "${ROOT}/tests/test_airspy_pipeline.sh" > "${TMP}/airspy_pipeline.txt" 2>&1; then
+    check "Airspy 파이프라인 시험 (tests/test_airspy_pipeline.sh)" 1
+  else
+    check "Airspy 파이프라인 시험 (tests/test_airspy_pipeline.sh)" 0
+    cat "${TMP}/airspy_pipeline.txt"
+  fi
+else
+  echo "  (rs41_iqdec/gen_rs41_iq 없음 — 빌드 필요)"
+  fail=$((fail + 1))
+fi
+
 echo "== 웹 뷰어 =="
 if [[ -x "${BUILD}/rs41_web" ]]; then
   WEB_DIR="${TMP}/webcsv"
