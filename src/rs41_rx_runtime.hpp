@@ -1145,11 +1145,35 @@ struct FrameHandlers {
     int decoded = 0;
     int decoded_nogps = 0;
     int ignored = 0;
+    // 같은 존데에서 직전 프레임의 PTU/위성 (JSON 이 한두 프레임 생략해도 CSV/웹에 남긴다).
+    rs41::Telemetry last_keep;
+    std::chrono::steady_clock::time_point last_keep_at{};
 };
 
 // 프레임 한 개를 로그/CSV/UDP 로 내보낸다. json_line 이 비어 있으면 GPS 없는 프레임으로 보고 JSON 을 만든다.
 inline void emit_frame(rs41::Telemetry& tel, const std::string& json_line, FrameHandlers& h) {
+    (void)json_line;
+    // 같은 존데의 최근 센서값을 이어 쓴다 (재시작 직후 보정 전, PTU CRC 실패 등). 3분까지만.
+    if (!tel.serial.empty() && tel.serial == h.last_keep.serial) {
+        const auto age = std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::steady_clock::now() - h.last_keep_at).count();
+        if (age >= 0 && age < 180) rs41::fill_missing_telemetry(tel, h.last_keep);
+    }
     rs41::fill_xdata_fields(tel);
+    if (!tel.serial.empty()) {
+        if (tel.serial != h.last_keep.serial) h.last_keep = rs41::Telemetry{};
+        h.last_keep.serial = tel.serial;
+        rs41::fill_missing_telemetry(h.last_keep, tel);
+        // 방금 받은 유효 값은 항상 최신으로 덮는다.
+        if (rs41::valid_temp(tel.temp)) h.last_keep.temp = tel.temp;
+        if (rs41::valid_humidity(tel.humidity)) h.last_keep.humidity = tel.humidity;
+        if (rs41::valid_pressure(tel.pressure)) h.last_keep.pressure = tel.pressure;
+        if (rs41::valid_batt(tel.batt_v)) h.last_keep.batt_v = tel.batt_v;
+        if (tel.sats > 0) h.last_keep.sats = tel.sats;
+        if (!tel.type.empty()) h.last_keep.type = tel.type;
+        if (rs41::valid_freq_mhz(tel.freq_mhz)) h.last_keep.freq_mhz = tel.freq_mhz;
+        h.last_keep_at = std::chrono::steady_clock::now();
+    }
     std::string live = format_live(tel);
     if (!tel.gps_valid) live += "  [GPS 없음]";
     if (h.echo_live) {
@@ -1159,7 +1183,7 @@ inline void emit_frame(rs41::Telemetry& tel, const std::string& json_line, Frame
     if (h.log) h.log->info(live);
     if (h.csv) h.csv->write(tel);
     if (h.udp) {
-        h.udp->send_json_line(json_line.empty() ? rs41::nogps_json_line(tel) : json_line);
+        h.udp->send_json_line(rs41::telemetry_json_line(tel));
         h.udp->send_csv_line(tel);
     }
     ++h.decoded;
@@ -1196,7 +1220,7 @@ inline bool handle_decoder_line(const std::string& raw, FrameHandlers& h) {
         ++h.ignored;
         return false;
     }
-    h.tracker.drop_frame(tel.frame);  // JSON(GPS 있음) 이 이 프레임을 이미 줬다
+    h.tracker.merge_and_drop(tel);  // JSON 에 없는 PTU/위성은 텍스트 줄에서 채운다
     emit_frame(tel, tline, h);
     return true;
 }

@@ -14,6 +14,7 @@
 // 식별자는 영어, 주석/메시지는 한국어.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
@@ -110,6 +111,73 @@ inline bool valid_sats(int v) { return v >= 0 && v <= 32; }
 inline bool valid_vel(double v) { return std::isfinite(v) && std::fabs(v) < 500.0; }
 inline bool valid_heading(double v) { return std::isfinite(v) && v >= 0.0 && v <= 360.0; }
 inline bool valid_freq_mhz(double v) { return std::isfinite(v) && v >= 400.0 && v <= 406.0; }
+
+// rs41mod 는 GPS 시각/위치 CRC 만 맞으면 JSON 을 낸다. 픽스가 아직이면 lat/lon 이 0 이고
+// 시각이 1980-01-06 (GPS 주 0) 이다. 그 값은 실제 위치가 아니므로 유효한 픽스로 보지 않는다.
+inline bool placeholder_gps_time(const std::string& ts) {
+    if (ts.size() < 10) return false;
+    return ts.compare(0, 10, "1980-01-05") == 0 || ts.compare(0, 10, "1980-01-06") == 0;
+}
+
+inline std::string utc_now_iso() {
+    using namespace std::chrono;
+    const auto now = system_clock::now();
+    const auto ms = duration_cast<milliseconds>(now.time_since_epoch()).count();
+    const time_t sec = static_cast<time_t>(ms / 1000);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &sec);
+#else
+    gmtime_r(&sec, &tm);
+#endif
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", tm.tm_year + 1900, tm.tm_mon + 1,
+                  tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<int>(ms % 1000));
+    return buf;
+}
+
+inline bool plausible_gps_fix(double lat, double lon, const std::string& timestamp = {}) {
+    if (!valid_lat(lat) || !valid_lon(lon)) return false;
+    if (std::fabs(lat) < 1e-4 && std::fabs(lon) < 1e-4) return false;
+    if (placeholder_gps_time(timestamp)) return false;
+    return true;
+}
+
+inline bool plausible_gps_fix(const Telemetry& t) {
+    return plausible_gps_fix(t.lat, t.lon, t.timestamp);
+}
+
+// 유효한 픽스가 아니면 0,0 같은 자리 표시 좌표를 비운다.
+inline void clear_implausible_gps(Telemetry& t) {
+    if (!plausible_gps_fix(t)) {
+        t.gps_valid = false;
+        t.lat = NAN;
+        t.lon = NAN;
+        t.alt = NAN;
+        t.vel_v = NAN;
+        t.vel_h = NAN;
+        t.heading = NAN;
+    }
+}
+
+// dst 에 없는 센서/형식 값을 src 에서 채운다 (JSON 에 PTU 가 빠지고 텍스트에는 있을 때, 또는
+// 직전 프레임 값을 잠시 이어 쓸 때). 위치는 복사하지 않는다.
+inline void fill_missing_telemetry(Telemetry& dst, const Telemetry& src) {
+    if (!valid_temp(dst.temp) && valid_temp(src.temp)) dst.temp = src.temp;
+    if (!valid_humidity(dst.humidity) && valid_humidity(src.humidity)) dst.humidity = src.humidity;
+    if (!valid_pressure(dst.pressure) && valid_pressure(src.pressure)) dst.pressure = src.pressure;
+    if (!valid_batt(dst.batt_v) && valid_batt(src.batt_v)) dst.batt_v = src.batt_v;
+    if (!valid_freq_mhz(dst.freq_mhz) && valid_freq_mhz(src.freq_mhz)) dst.freq_mhz = src.freq_mhz;
+    if (dst.sats <= 0 && src.sats > 0) dst.sats = src.sats;
+    if ((dst.type.empty() || dst.type == "RS41") && !src.type.empty() && src.type != "RS41") {
+        dst.type = src.type;
+    }
+    if (dst.aux_data.empty() && !src.aux_data.empty()) dst.aux_data = src.aux_data;
+    if (dst.burst_timer.empty() && !src.burst_timer.empty()) {
+        dst.burst_timer = src.burst_timer;
+        dst.bt_seconds = src.bt_seconds;
+    }
+}
 
 inline bool looks_sentinel_number(double v, const std::string& kind) {
     if (!std::isfinite(v)) return true;
@@ -462,8 +530,12 @@ inline bool telemetry_from_rs41mod_json(const std::string& line, Telemetry& t) {
 
     apply_sentinel_fields(t);
     bool gv = false;
-    if (json_get_bool(s, "gps_valid", gv)) t.gps_valid = gv;
-    else t.gps_valid = valid_lat(t.lat) && valid_lon(t.lon);
+    if (json_get_bool(s, "gps_valid", gv)) t.gps_valid = gv && plausible_gps_fix(t);
+    else t.gps_valid = plausible_gps_fix(t);
+    if (!t.gps_valid) {
+        clear_implausible_gps(t);
+        if (placeholder_gps_time(t.timestamp)) t.timestamp = utc_now_iso();
+    }
     return !t.serial.empty() || t.frame >= 0;
 }
 

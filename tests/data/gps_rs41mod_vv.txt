@@ -1,0 +1,8 @@
+# 실제 RS41 W2350483 (GPS 픽스 있음, 실내 창가). rs41mod -vv --json --ptu2 출력.
+# 2026-11-28 RadiosondePI, 405.3 MHz. 필드: temp, humidity, sats, tx_frequency, ref_datetime.
+[ 2545] (W2350483) (3.0 V)  Sat 2026-11-28 08:47:02.995 (W 2446)  lat: 36.38889  lon: 127.36985  alt: 121.16   vH:  0.1  D: 171.9  vV: 0.3  sats: 04   T=22.1C  RH2=39% 
+[ 2545]  0x2d: 57 42 d6 c5 aa c1 84 9e c7 c1 fd bc 3e 41 1e 16  
+{ "type": "RS41", "frame": 2545, "id": "W2350483", "datetime": "2026-11-28T08:47:02.995Z", "lat": 36.38889, "lon": 127.36985, "alt": 121.16438, "vel_h": 0.08106, "heading": 171.91614, "vel_v": 0.31117, "sats": 4, "bt": 65535, "batt": 3.00, "temp": 22.1, "humidity": 39.3, "subtype": "RS41-SG", "rs41_mainboard": "RSM414", "rs41_mainboard_fw": 20506, "tx_frequency": 405300, "ref_datetime": "GPS", "ref_position": "GPS" }
+[ 2546] (W2350483) (3.0 V)  Sat 2026-11-28 08:47:03.995 (W 2446)  lat: 36.38888  lon: 127.36985  alt: 119.93   vH:  0.8  D: 180.4  vV: 0.5  sats: 04   T=22.0C  RH2=39% 
+[ 2546]  0x2e: 4c c2 7c b8 8b 41 bb 32 f4 41 00 00 00 00 00 00  
+{ "type": "RS41", "frame": 2546, "id": "W2350483", "datetime": "2026-11-28T08:47:03.995Z", "lat": 36.38888, "lon": 127.36985, "alt": 119.93120, "vel_h": 0.79434, "heading": 180.39954, "vel_v": 0.48787, "sats": 4, "bt": 65535, "batt": 3.00, "temp": 22.0, "humidity": 39.4, "subtype": "RS41-SG", "rs41_mainboard": "RSM414", "rs41_mainboard_fw": 20506, "tx_frequency": 405300, "ref_datetime": "GPS", "ref_position": "GPS" }

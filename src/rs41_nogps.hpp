@@ -6,7 +6,8 @@
 // GPS 를 못 잡았으면(위성 0개, 날짜 1980-01-06) 프레임은 정상 복호되는데도 JSON 이 하나도 안 나온다.
 // 그래서 rs41mod 의 텍스트 출력(-vv: 프레임 줄 + XDATA 줄)을 같이 읽어,
 // "위치(lat:)가 없는 프레임" 을 일련번호/프레임/온도/습도/기압/배터리/XDATA 로 복원한다 (gps_valid=false, sats=0).
-// GPS 가 잡힌 프레임은 이전과 같이 JSON 줄이 처리하며, 텍스트 줄은 무시한다 (중복 없음).
+// GPS 가 잡힌 프레임은 JSON 줄을 쓰되, JSON 에 온도/습도/위성이 없으면 텍스트 줄 값으로 채운다.
+// (rs41mod 는 PTU CRC 가 안 맞거나 보정 전이면 JSON 에서 temp/humidity 를 생략한다.)
 //
 // 텍스트 형식 (rs1729/RS demod/mod/rs41mod.c, prn_frm/prn_gpstime/prn_gpspos/prn_ptu):
 //   [  680] (W2350483) (3.0 V)  Sun 1980-01-06 00:00:00.000 (W 0)   T=23.0C  RH2=37%
@@ -37,23 +38,6 @@ inline bool is_frame_text_line(const std::string& s) {
         if (i > d0 && i < s.size() && s[i] == ']') return true;
     }
     return s.compare(0, 7, "# xdata") == 0;
-}
-
-inline std::string utc_now_iso() {
-    using namespace std::chrono;
-    const auto now = system_clock::now();
-    const auto ms = duration_cast<milliseconds>(now.time_since_epoch()).count();
-    const time_t sec = static_cast<time_t>(ms / 1000);
-    std::tm tm{};
-#ifdef _WIN32
-    gmtime_s(&tm, &sec);
-#else
-    gmtime_r(&sec, &tm);
-#endif
-    char buf[64];
-    std::snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", tm.tm_year + 1900, tm.tm_mon + 1,
-                  tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, static_cast<int>(ms % 1000));
-    return buf;
 }
 
 // 프레임 한 줄 → 숫자. key 바로 뒤의 숫자를 읽는다. 없으면 false.
@@ -111,7 +95,6 @@ public:
         const std::string id = trim(rest.substr(1, close - 1));
         const std::string body = rest.substr(close + 1);
         if (id.empty()) return true;                        // 아직 ID 를 못 읽음
-        if (body.find("lat:") != std::string::npos) return true;  // GPS 위치 있음 → JSON 줄이 처리
         if (body.find("[ERROR]") != std::string::npos) return true;
         // CRC 오류 표시 [01010] 가 붙은 프레임은 값이 믿을 수 없다.
         for (size_t p = body.find('['); p != std::string::npos; p = body.find('[', p + 1)) {
@@ -150,11 +133,31 @@ public:
         if (text_number_after(body, "RH2=", v)) cur_.humidity = v;
         else if (text_number_after(body, "_RH=", v)) cur_.humidity = v;
         if (text_number_after(body, " P=", v)) cur_.pressure = v;
+        if (text_number_after(body, "lat:", v) && valid_lat(v)) cur_.lat = v;
+        if (text_number_after(body, "lon:", v) && valid_lon(v)) cur_.lon = v;
+        if (text_number_after(body, "alt:", v) && valid_alt(v)) cur_.alt = v;
+        if (text_number_after(body, "vH:", v) && valid_vel(v)) cur_.vel_h = v;
+        if (text_number_after(body, "vV:", v) && valid_vel(v)) cur_.vel_v = v;
+        if (text_number_after(body, " D:", v) && valid_heading(v)) cur_.heading = v;
+        if (text_number_after(body, "sats:", v)) {
+            const int sv = static_cast<int>(v + (v >= 0 ? 0.5 : -0.5));
+            if (valid_sats(sv)) cur_.sats = sv;
+        }
+        cur_.gps_valid = plausible_gps_fix(cur_);
+        if (!cur_.gps_valid) clear_implausible_gps(cur_);
         parse_info_tokens(body);
         return true;
     }
 
-    // JSON(GPS 있음) 이 같은 프레임을 이미 줬으면 텍스트 쪽은 버린다.
+    // JSON 이 같은 프레임을 줬으면, JSON 에 없는 PTU/위성 값을 텍스트에서 채우고 대기를 끝낸다.
+    void merge_and_drop(Telemetry& tel) {
+        if (!open_) return;
+        if (tel.frame >= 0 && cur_.frame != tel.frame) return;
+        fill_missing_telemetry(tel, cur_);
+        open_ = false;
+    }
+
+    // JSON 이 같은 프레임을 이미 줬으면 텍스트 쪽은 버린다.
     void drop_frame(int frame) {
         if (open_ && cur_.frame == frame) open_ = false;
     }
@@ -222,11 +225,22 @@ inline std::string json_str_escape(const std::string& s) {
     return o;
 }
 
-// rs41mod 의 JSON 과 같은 키 이름으로, 웹 뷰어(UDP)에 보낼 한 줄. lat/lon/alt 는 넣지 않는다.
-inline std::string nogps_json_line(const Telemetry& t) {
+// 수신기가 웹 뷰어(UDP)에 보내는 정규화된 JSON. GPS 가 없으면 lat/lon/alt 를 넣지 않는다.
+// (rs41mod 원문 JSON 을 그대로 보내면, 텍스트에서 채운 PTU 나 gps_valid 가 빠질 수 있다.)
+inline std::string telemetry_json_line(const Telemetry& t) {
     std::ostringstream o;
     o << "{ \"type\": \"RS41\", \"frame\": " << t.frame << ", \"id\": \"" << json_str_escape(t.serial)
-      << "\", \"datetime\": \"" << json_str_escape(t.timestamp) << "\", \"gps_valid\": false, \"sats\": 0";
+      << "\", \"datetime\": \"" << json_str_escape(t.timestamp) << "\""
+      << ", \"gps_valid\": " << (t.gps_valid ? "true" : "false")
+      << ", \"sats\": " << (valid_sats(t.sats) ? t.sats : 0);
+    if (t.gps_valid) {
+        if (valid_lat(t.lat)) o << ", \"lat\": " << fmt_num(t.lat, 5);
+        if (valid_lon(t.lon)) o << ", \"lon\": " << fmt_num(t.lon, 5);
+        if (valid_alt(t.alt)) o << ", \"alt\": " << fmt_num(t.alt, 2);
+        if (valid_vel(t.vel_h)) o << ", \"vel_h\": " << fmt_num(t.vel_h, 1);
+        if (valid_heading(t.heading)) o << ", \"heading\": " << fmt_num(t.heading, 1);
+        if (valid_vel(t.vel_v)) o << ", \"vel_v\": " << fmt_num(t.vel_v, 1);
+    }
     if (valid_batt(t.batt_v)) o << ", \"batt\": " << fmt_num(t.batt_v, 2);
     if (valid_temp(t.temp)) o << ", \"temp\": " << fmt_num(t.temp, 1);
     if (valid_humidity(t.humidity)) o << ", \"humidity\": " << fmt_num(t.humidity, 1);
@@ -238,5 +252,8 @@ inline std::string nogps_json_line(const Telemetry& t) {
     o << " }";
     return o.str();
 }
+
+// 예전 이름. GPS 없는 프레임도 telemetry_json_line 과 같다.
+inline std::string nogps_json_line(const Telemetry& t) { return telemetry_json_line(t); }
 
 }  // namespace rs41

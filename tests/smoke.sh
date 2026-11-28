@@ -232,6 +232,16 @@ if [[ -x "${BUILD}/rs41_receiver_pi" ]]; then
   fi
 fi
 
+echo "== GPS 있는 프레임의 PTU/위성 =="
+if [[ -x "${BUILD}/rs41_receiver_pi" ]]; then
+  if BUILD="${BUILD}" bash "${ROOT}/tests/test_gps_ptu.sh" > "${TMP}/gps_ptu_test.txt" 2>&1; then
+    check "GPS JSON PTU 시험 (tests/test_gps_ptu.sh)" 1
+  else
+    check "GPS JSON PTU 시험 (tests/test_gps_ptu.sh)" 0
+    cat "${TMP}/gps_ptu_test.txt"
+  fi
+fi
+
 echo "== Airspy 경로 (합성 신호, 가짜 airspy_rx) =="
 if [[ -x "${BUILD}/rs41_iqdec" && -x "${BUILD}/gen_rs41_iq" ]]; then
   if BUILD="${BUILD}" bash "${ROOT}/tests/test_airspy_pipeline.sh" > "${TMP}/airspy_pipeline.txt" 2>&1; then

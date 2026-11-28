@@ -160,23 +160,26 @@ static std::string xdata_latest_json(const std::vector<rs41::Telemetry>& rows) {
     return o.str();
 }
 
+static void fill_status_ptu(rs41::Telemetry& t, const std::vector<rs41::Telemetry>& rows,
+                            size_t max_look = 30) {
+    const size_t n = rows.size();
+    for (size_t k = 0; k < max_look && k < n; ++k) {
+        const auto& r = rows[n - 1 - k];
+        if (!t.serial.empty() && !r.serial.empty() && r.serial != t.serial) continue;
+        rs41::fill_missing_telemetry(t, r);
+    }
+}
+
 static std::string status_from_rows(const std::vector<rs41::Telemetry>& rows,
-                                    const std::string& source, bool live) {
+                                    const std::string& source, bool live,
+                                    const std::vector<rs41::Telemetry>* extra = nullptr) {
     rs41::Telemetry t;
     if (!rows.empty()) {
         t = rows.back();
-        // 온도/습도/기압/배터리는 프레임마다 빠질 수 있으므로(PTU 보정 전, CRC 오류 등)
+        // 온도/습도/기압/배터리/위성은 프레임마다 빠질 수 있으므로(PTU 보정 전, CRC 오류 등)
         // 같은 존데의 최근 프레임 값으로 채운다. 위치/고도/GPS 상태는 마지막 프레임 그대로.
-        const size_t n = rows.size();
-        for (size_t k = 1; k < 16 && k < n; ++k) {
-            const auto& r = rows[n - 1 - k];
-            if (r.serial != t.serial) break;
-            if (!std::isfinite(t.temp) && std::isfinite(r.temp)) t.temp = r.temp;
-            if (!std::isfinite(t.humidity) && std::isfinite(r.humidity)) t.humidity = r.humidity;
-            if (!std::isfinite(t.pressure) && std::isfinite(r.pressure)) t.pressure = r.pressure;
-            if (!std::isfinite(t.batt_v) && std::isfinite(r.batt_v)) t.batt_v = r.batt_v;
-            if (!std::isfinite(t.freq_mhz) && std::isfinite(r.freq_mhz)) t.freq_mhz = r.freq_mhz;
-        }
+        fill_status_ptu(t, rows, 16);
+        if (extra) fill_status_ptu(t, *extra, 40);
     }
     std::ostringstream o;
     o << "{\"serial\":\"" << json_escape(t.serial) << "\""
@@ -543,17 +546,32 @@ int main(int argc, char** argv) {
         std::vector<rs41::Telemetry> rows;
         std::string source = "csv";
         bool live = false;
+        std::vector<rs41::Telemetry> extra;
+        const std::vector<rs41::Telemetry>* extra_ptr = nullptr;
         if (store.has_live()) {
             rows = store.copy_live();
             source = "udp";
             live = true;
+            // 수신기 재시작 직후 라이브 JSON 에 PTU 가 없을 수 있다. 같은 존데의 최근 CSV 로 채운다.
+            const std::string serial = rows.empty() ? std::string() : rows.back().serial;
+            if (!serial.empty()) {
+                for (const auto& f : store.list_flights()) {
+                    if (f.serial != serial) continue;
+                    if (f.file.size() < 4 || f.file.compare(f.file.size() - 4, 4, ".csv") != 0) continue;
+                    if (const auto* c = store.get_csv(f.file)) {
+                        extra = c->load.rows;
+                        extra_ptr = &extra;
+                    }
+                    break;
+                }
+            }
         } else {
             const auto f = store.newest_file();
             if (!f.empty()) {
                 if (const auto* c = store.get_csv(f)) rows = c->load.rows;
             }
         }
-        res.set_content("{\"ok\":true,\"status\":" + status_from_rows(rows, source, live) + "}",
+        res.set_content("{\"ok\":true,\"status\":" + status_from_rows(rows, source, live, extra_ptr) + "}",
                         "application/json; charset=utf-8");
     });
 
