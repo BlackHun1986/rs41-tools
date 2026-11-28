@@ -127,6 +127,8 @@ fi
 mkdir -p /var/log/rs41-tools /etc/rs41-tools
 chown -R rs41:rs41 /var/log/rs41-tools
 chmod 0755 /var/log/rs41-tools
+mkdir -p /var/log/rs41-tools/ctl
+chown rs41:rs41 /var/log/rs41-tools/ctl
 
 CONF=/etc/rs41-tools/rs41_receiver.conf
 if [[ ! -f "${CONF}" ]]; then
@@ -141,6 +143,9 @@ else
     echo "  → Airspy 를 쓰려면 ${CONF} 에 sdr=airspy 를 넣으세요."
   fi
 fi
+
+# 웹 뷰어의 "이 주파수로 수신" 이 freq= 를 저장할 수 있도록, 수신 데몬(rs41)이 설정 파일에 쓸 수 있게 한다.
+chgrp rs41 "${CONF}" && chmod 0664 "${CONF}" || true
 
 echo "== systemd 유닛 =="
 install -m 0644 "${SCRIPT_DIR}/rs41-receiver.service" /etc/systemd/system/rs41-receiver.service

@@ -38,6 +38,10 @@ endif()
 add_executable(rs41_iqdec src/rs41_iqdec.cpp)
 target_include_directories(rs41_iqdec PRIVATE ${RS41_INCLUDE})
 
+# 스펙트럼 스캐너 (400–406 MHz 평균 FFT + 피크 검출). 수신 데몬이 airspy_rx 를 멈춘 뒤 호출한다.
+add_executable(rs41_scan src/rs41_scan.cpp)
+target_include_directories(rs41_scan PRIVATE ${RS41_INCLUDE})
+
 add_executable(rs41_web src/rs41_web.cpp)
 target_include_directories(rs41_web PRIVATE ${RS41_INCLUDE} ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
 rs41_link_fs(rs41_web)
@@ -52,9 +56,13 @@ target_include_directories(test_eg_xdata PRIVATE ${RS41_INCLUDE})
 add_executable(test_iqdec tests/test_iqdec.cpp)
 target_include_directories(test_iqdec PRIVATE ${RS41_INCLUDE})
 
-add_executable(gen_rs41_iq tests/gen_rs41_iq.cpp)
+add_executable(test_spectrum tests/test_spectrum.cpp)
+target_include_directories(test_spectrum PRIVATE ${RS41_INCLUDE})
 
-set(RS41_INSTALL_TARGETS rs41_analyzer rs41_receiver rs41_web rs41_iqdec)
+add_executable(gen_rs41_iq tests/gen_rs41_iq.cpp)
+add_executable(gen_wideband_iq tests/gen_wideband_iq.cpp)
+
+set(RS41_INSTALL_TARGETS rs41_analyzer rs41_receiver rs41_web rs41_iqdec rs41_scan)
 if(UNIX)
   list(APPEND RS41_INSTALL_TARGETS rs41_receiver_pi)
 endif()

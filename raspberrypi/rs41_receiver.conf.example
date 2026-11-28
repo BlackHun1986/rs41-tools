@@ -36,6 +36,16 @@ device=0
 # airspy_rx=airspy_rx
 # iqdec=rs41_iqdec
 
+# --- 웹 스펙트럼 스캐너 / 주파수 변경 (sdr=airspy). 모두 선택 ---
+# 웹 뷰어와 요청을 주고받는 디렉터리 (기본: output_dir/ctl)
+# control_dir=/var/log/rs41-tools/ctl
+# 스캔 캡처용 airspy 이득 0..21 (수신 이득과 별개; 강한 신호 근처 과부하 방지를 위해 낮게)
+# spectrum_gain=5
+# spectrum_rate=10000000
+# spectrum_capture_s=0.5
+# spectrum_threshold_db=8
+# spectrum_tool=rs41_scan
+
 # 기본은 IQ (sox 불필요, Pi 에 적합)
 iq=1
 decoder=/usr/local/bin/rs41mod

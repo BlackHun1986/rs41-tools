@@ -245,6 +245,19 @@ else
   fail=$((fail + 1))
 fi
 
+echo "== 스펙트럼 스캐너 (합성 광대역 IQ, 가짜 airspy_rx) =="
+if [[ -x "${BUILD}/rs41_scan" && -x "${BUILD}/gen_wideband_iq" && -x "${BUILD}/test_spectrum" ]]; then
+  if BUILD="${BUILD}" bash "${ROOT}/tests/test_spectrum.sh" > "${TMP}/spectrum_test.txt" 2>&1; then
+    check "스펙트럼 스캐너 시험 (tests/test_spectrum.sh)" 1
+  else
+    check "스펙트럼 스캐너 시험 (tests/test_spectrum.sh)" 0
+    cat "${TMP}/spectrum_test.txt"
+  fi
+else
+  echo "  (rs41_scan/gen_wideband_iq/test_spectrum 없음 — 빌드 필요)"
+  fail=$((fail + 1))
+fi
+
 echo "== 웹 뷰어 =="
 if [[ -x "${BUILD}/rs41_web" ]]; then
   WEB_DIR="${TMP}/webcsv"

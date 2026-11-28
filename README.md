@@ -8,6 +8,7 @@ Vaisala **RS41** 라디오존데 로그 분석기와 RTL-SDR 수신 래퍼입니
 | `rs41_receiver` | `rtl_fm` + (선택 `sox`) + `rs41mod` 파이프라인을 실행해 실시간 디코딩. 결과를 분석기가 읽는 CSV 로 저장 |
 | `rs41_receiver_pi` | 라즈베리파이 데몬: IQ 기본, 설정 파일, 일별 CSV, 주파수 스캔, UDP, GPIO LED. SDR 은 RTL-SDR(기본) 또는 **Airspy R2** (`sdr=airspy`) |
 | `rs41_iqdec` | Airspy 의 광대역 IQ(2.5/10 MSPS)를 `rs41mod` 가 받는 약 48 kHz IQ 로 낮추는 데시메이터 (`airspy_rx` 와 `rs41mod` 사이) |
+| `rs41_scan` | 400–406 MHz 스펙트럼 스캐너: Airspy 를 10 MSPS 로 잠깐 캡처해 평균 FFT 와 신호(피크) 목록을 JSON 한 줄로 출력. 웹 뷰어의 “스펙트럼 스캐너”가 `rs41_receiver_pi` 를 통해 호출 |
 | `rs41_web` | 파이에서 돌아가는 웹 뷰어. 같은 LAN 의 PC 브라우저에서 `http://<파이IP>:8080` |
 
 두 프로그램은 **같은 auto_rx CSV 형식**으로 연결됩니다. 수신기가 쓴 CSV 를 분석기에 그대로 넣으면 됩니다.
@@ -398,6 +399,29 @@ cmake --build build-aarch64 -j
 
 웹에서 할 수 있는 것: 실시간 상태(일련번호, 주파수, 마지막 프레임, SNR, 위치/고도/PTU), 고도-온도·고도-습도·고도-시간 그래프, 오프라인 궤적 캔버스와 OpenStreetMap 링크, **XDATA 변환값 그래프**(필드 선택, 고도/시간, 작은 그래프 여러 개 또는 겹쳐 그리기, 실시간 갱신), XDATA 최신값 패널, 최근 프레임 표, 지난 CSV 선택, CSV 다운로드. 자동 새로고침은 SSE(+폴링 백업)입니다.
 
+### 스펙트럼 스캐너 (웹 뷰어, Airspy 전용)
+
+웹 뷰어 맨 위의 **스펙트럼 스캐너** 카드는 지금 400–406 MHz 에 어떤 신호가 있는지 보여 줍니다 (스펙트럼 선 그래프, 워터폴, 신호 표). 신호 옆의 **“이 주파수로 수신”** 버튼은 수신 주파수를 바꿉니다.
+
+동작 방식 (Airspy 는 한 번에 한 프로세스만 열 수 있어서):
+
+1. 웹은 Airspy 를 열지 않고, 제어 디렉터리(`control_dir`, 기본 `<output_dir>/ctl`)에 요청 파일만 씁니다.
+2. SDR 을 쥐고 있는 `rs41_receiver_pi` 가 요청을 보고 수신 파이프라인을 **멈춘 뒤** `rs41_scan` 을 실행합니다.
+3. `rs41_scan` 은 10 MSPS 로 중심 401.5, 404.5 MHz 를 차례로 0.5 초씩 캡처합니다 (한 번에 ±4 MHz 만 쓰므로 400–406 MHz 가 겹쳐서 덮이고, 각 캡처의 중심(DC) 스퍼 ±100 kHz 는 다른 캡처의 값으로 대체합니다). 4096점 Welch 평균 FFT (bin 2.44 kHz)로 합친 뒤, 중앙값을 잡음 바닥으로 보고 바닥 위 8 dB 이상이면서 주변보다 8 dB 이상 솟은 피크를 신호로 냅니다.
+4. 끝나면 데몬이 **같은 주파수로 새 세션**을 시작합니다. 스캔 시간은 잠금(`lock_timeout_s`)/스캔 대기 타이머에 포함되지 않습니다 (세션이 새로 시작).
+
+스캔은 수 초(보통 3–5초) 걸리고 그동안 수신이 멈춥니다. “연속 스캔”은 스캔 사이에 3초씩 수신을 재개하며 10분 뒤 자동으로 꺼집니다.
+
+**스캔 이득은 수신 이득과 별개**입니다 (`spectrum_gain`, 기본 5, 웹에서 0–21 로 바꿀 수 있음). 강한 신호가 가까울 때 수신용 이득(예: 12)으로 보면 ADC 가 과부하되어 가짜 신호가 생길 수 있습니다. 결과에 클리핑이나 매우 강한 신호 경고가 나오면 이득을 낮추세요. `sdr=airspy` 에서만 동작합니다.
+
+**주파수 변경**: 웹이 요청하면 데몬이 400–406 MHz 를 검증하고(1 kHz 단위로 반올림) 설정 파일의 `freq=` 를 고치고(`scan=` 목록이 있으면 주석 처리) 수신을 새 주파수로 다시 시작합니다 (서비스 재시작 불필요). 데몬 사용자(`rs41`)가 설정 파일에 쓸 수 있어야 저장됩니다: `install.sh` 가 `root:rs41 664` 로 맞춥니다. 쓸 수 없으면 현재 실행에만 적용하고 화면에 이유를 보여 줍니다.
+
+설정 키 (모두 선택): `control_dir`, `spectrum_gain` (0–21), `spectrum_rate` (10000000 | 2500000), `spectrum_capture_s` (중심당 캡처 초, 기본 0.5), `spectrum_threshold_db` (기본 8), `spectrum_tool` (`rs41_scan` 경로).
+
+`rs41_scan` 단독 실행 (수신 데몬을 먼저 멈춰야 합니다): `sudo systemctl stop rs41-receiver; rs41_scan --gain 5 --serial 0x... | python3 -m json.tool | head -40; sudo systemctl start rs41-receiver`
+
+웹의 요청은 `X-Requested-With: rs41` 헤더가 있어야 처리됩니다 (다른 웹페이지가 LAN 에서 몰래 요청하는 것을 막는 최소 장치; 인증은 아닙니다).
+
 ## 시험
 
 Linux:
@@ -420,6 +444,15 @@ RS41MOD=/usr/local/bin/rs41mod bash tests/test_airspy_pipeline.sh
 ```
 
 `gen_rs41_iq` 가 만든 합성 RS41 신호(GFSK 4800 baud, int16 IQ, 2.5/10 MSPS, 잡음·간섭·주파수 오프셋·클럭 ppm 오차 포함)를 `rs41_iqdec` → `rs41mod -r` 에 통과시켜 프레임 320 바이트가 그대로 복원되는지 확인하고, 가짜 `airspy_rx`(`tests/fake_airspy_rx.sh`)로 `rs41_receiver_pi --sdr airspy` 의 명령·오류 처리를 확인합니다. `rs41mod` 가 없으면 복호 부분만 건너뜁니다.
+
+스펙트럼 스캐너 시험 (`tests/test_spectrum.sh`, `smoke.sh` 가 함께 실행):
+
+```bash
+./build/test_spectrum            # FFT 보정(풀스케일 톤 = 0 dBFS), 합치기, DC 스퍼 제외, 피크 검출, 설정 freq 치환
+bash tests/test_spectrum.sh
+```
+
+`gen_wideband_iq` 가 만든 합성 광대역 IQ(10 MSPS: CW, 4800 baud GFSK, 잡음, DC 스퍼)를 가짜 `airspy_rx`(`tests/fake_airspy_scan.sh`)로 내보내 `rs41_scan` 의 피크 주파수/레벨/인자를 확인하고, 가짜 `airspy_rx`/`rs41mod` 와 함께 `rs41_receiver_pi` + `rs41_web` 을 띄워 웹 요청 → 수신 정지 → 10 MSPS 캡처 2회 → 같은 주파수로 수신 재개, 그리고 주파수 변경 저장·입력 검증을 확인합니다.
 
 ## 법적 안내
 

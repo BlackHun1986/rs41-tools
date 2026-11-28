@@ -5,6 +5,7 @@
 // 정적 UI 는 CDN 없이 web/ 또는 내장 리소스로 제공한다.
 
 #include "rs41_common.hpp"
+#include "rs41_control.hpp"
 #include "rs41_csv.hpp"
 #include "rs41_rx_runtime.hpp"
 #include "xdata.hpp"
@@ -410,6 +411,7 @@ static void print_usage(const char* argv0) {
         << "  --bind ADDR          바인드 주소 (기본 0.0.0.0)\n"
         << "  --web-root DIR       정적 파일 경로 (index.html, style.css, app.js)\n"
         << "  --udp-listen PORT    수신기가 보내는 JSON UDP 를 이 포트에서 수신 (0 이면 끔)\n"
+        << "  --control-dir DIR    수신 데몬과 스캔/주파수 변경 요청을 주고받는 디렉터리 (기본: <output-dir>/ctl)\n"
         << "  --log-file FILE\n"
         << "  -h, --help\n";
 }
@@ -418,7 +420,7 @@ int main(int argc, char** argv) {
     rs41rx::setup_utf8_console();
     rs41rx::install_stop_handler();
 
-    std::string config, output_dir, bind = "0.0.0.0", web_root, log_file;
+    std::string config, output_dir, bind = "0.0.0.0", web_root, log_file, control_dir;
     int port = 8080;
     int udp_listen = 50000;
     bool udp_listen_set = false;
@@ -450,6 +452,8 @@ int main(int argc, char** argv) {
             udp_listen_set = true;
         } else if (a == "--log-file") {
             log_file = need("--log-file");
+        } else if (a == "--control-dir") {
+            control_dir = need("--control-dir");
         } else {
             std::cerr << "알 수 없는 옵션: " << a << "\n";
             print_usage(argv[0]);
@@ -466,6 +470,7 @@ int main(int argc, char** argv) {
         }
         if (output_dir.empty()) output_dir = opt.output_dir;
         if (log_file.empty()) log_file = opt.log_file;
+        if (control_dir.empty()) control_dir = opt.control_dir;
         // 웹 전용 키
         std::ifstream in(config);
         std::string line;
@@ -508,6 +513,9 @@ int main(int argc, char** argv) {
         log.error("정적 UI (web/index.html) 를 찾지 못했습니다. --web-root 를 지정하세요.");
         return 1;
     }
+    // 제어 디렉터리: 명시했거나 output_dir 이 명시된 경우에만 사용 (현재 디렉터리에 멋대로 만들지 않는다)
+    rs41ctl::Paths ctl;
+    ctl.dir = rs41ctl::default_control_dir(control_dir, output_dir);
     if (output_dir.empty()) output_dir = ".";
     if (!fs::exists(output_dir)) {
         log.warn("출력 디렉터리가 아직 없습니다: " + output_dir);
@@ -611,6 +619,123 @@ int main(int argc, char** argv) {
         res.set_header("Content-Disposition",
                        "attachment; filename=\"" + fs::path(path).filename().string() + "\"");
         res.set_content(ss.str(), "text/csv; charset=utf-8");
+    });
+
+
+    // ---------------- 스펙트럼 스캐너 / 주파수 변경 ----------------
+    // 웹은 Airspy 를 열지 않는다. 요청 파일을 control_dir 에 쓰면 수신 데몬이 파이프라인을 멈추고 처리한다.
+    if (ctl.enabled()) {
+        if (!rs41rx::mkdir_p(ctl.dir)) {
+            log.warn("제어 디렉터리를 만들 수 없습니다: " + ctl.dir + " (스캐너 비활성)");
+            ctl.dir.clear();
+        } else {
+            log.info("스캐너 제어 디렉터리: " + ctl.dir);
+        }
+    }
+    auto json_or_null = [](const std::string& txt) {
+        const std::string t = rs41::trim(txt);
+        return (!t.empty() && t[0] == '{') ? t : std::string("null");
+    };
+    auto reply = [](httplib::Response& res, int code, const std::string& body) {
+        res.status = code;
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(body, "application/json; charset=utf-8");
+    };
+    // 같은 LAN 의 다른 웹페이지가 몰래 POST 하지 못하게: 사용자 지정 헤더가 필요하다 (브라우저는 교차 출처 요청에 허락 없이 붙일 수 없음).
+    auto from_viewer = [](const httplib::Request& r) { return r.get_header_value("X-Requested-With") == "rs41"; };
+    constexpr double kReqStaleS = 20.0;  // 수신 데몬이 이 시간 안에 요청을 가져가지 않으면 응답 없음
+
+    svr.Get("/api/spectrum", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!ctl.enabled()) {
+            reply(res, 200, "{\"ok\":true,\"enabled\":false}");
+            return;
+        }
+        bool pending = rs41ctl::exists(ctl.scan_req());
+        bool stale = false;
+        if (pending && rs41ctl::age_seconds(ctl.scan_req()) > kReqStaleS) {
+            rs41ctl::remove_file(ctl.scan_req());
+            pending = false;
+            stale = true;
+        }
+        long long since = 0;
+        if (req.has_param("since")) {
+            try { since = std::stoll(req.get_param_value("since")); } catch (...) { since = 0; }
+        }
+        // 결과 파일의 에포크는 JSON 안의 "epoch" 를 쓴다 (파일 mtime 변환 이식성 문제 회피)
+        const std::string result = rs41ctl::read_file(ctl.scan_json());
+        long long epoch = 0;
+        {
+            const auto p = result.find("\"epoch\":");
+            if (p != std::string::npos) epoch = std::atoll(result.c_str() + p + 8);
+        }
+        std::ostringstream o;
+        o << "{\"ok\":true,\"enabled\":true,\"pending\":" << (pending ? "true" : "false")
+          << ",\"stale\":" << (stale ? "true" : "false")
+          << ",\"status\":" << json_or_null(rs41ctl::read_file(ctl.scan_status()))
+          << ",\"rx\":" << json_or_null(rs41ctl::read_file(ctl.rx_json()))
+          << ",\"result_epoch\":" << epoch
+          << ",\"result\":" << ((epoch && (!req.has_param("since") || epoch > since)) ? json_or_null(result) : std::string("null"))
+          << "}";
+        reply(res, 200, o.str());
+    });
+
+    svr.Post("/api/spectrum/scan", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!from_viewer(req)) { reply(res, 403, "{\"ok\":false,\"msg\":\"forbidden\"}"); return; }
+        if (!ctl.enabled()) { reply(res, 503, "{\"ok\":false,\"msg\":\"제어 디렉터리가 설정되지 않았습니다\"}"); return; }
+        std::string gain_line;
+        if (req.has_param("gain")) {
+            int g = -1;
+            try {
+                size_t idx = 0;
+                const std::string gs = req.get_param_value("gain");
+                g = std::stoi(gs, &idx);
+                if (idx != gs.size()) g = -1;
+            } catch (...) { g = -1; }
+            if (g < 0 || g > 21) { reply(res, 400, "{\"ok\":false,\"msg\":\"gain 은 0..21 정수여야 합니다\"}"); return; }
+            gain_line = "gain=" + std::to_string(g) + "\n";
+        }
+        if (rs41ctl::exists(ctl.scan_req()) && rs41ctl::age_seconds(ctl.scan_req()) <= kReqStaleS) {
+            reply(res, 200, "{\"ok\":true,\"already\":true}");
+            return;
+        }
+        const std::string id = rs41ctl::new_request_id();
+        if (!rs41ctl::write_atomic(ctl.scan_req(), "id=" + id + "\n" + gain_line)) {
+            reply(res, 500, "{\"ok\":false,\"msg\":\"요청 파일을 쓸 수 없습니다 (" + json_escape(ctl.dir) + ")\"}");
+            return;
+        }
+        log.info("스캔 요청 id=" + id + (gain_line.empty() ? "" : " " + rs41::trim(gain_line)));
+        reply(res, 200, "{\"ok\":true,\"id\":\"" + id + "\"}");
+    });
+
+    svr.Post("/api/tune", [&](const httplib::Request& req, httplib::Response& res) {
+        if (!from_viewer(req)) { reply(res, 403, "{\"ok\":false,\"msg\":\"forbidden\"}"); return; }
+        if (!ctl.enabled()) { reply(res, 503, "{\"ok\":false,\"msg\":\"제어 디렉터리가 설정되지 않았습니다\"}"); return; }
+        double f = 0;
+        std::string err;
+        if (!req.has_param("freq") || !rs41rx::parse_freq_mhz(req.get_param_value("freq"), f, err)) {
+            if (err.empty()) err = "freq 가 필요합니다";
+            reply(res, 400, "{\"ok\":false,\"msg\":\"" + json_escape(err) + "\"}");
+            return;
+        }
+        f = std::round(f * 1000.0) / 1000.0;
+        const std::string id = rs41ctl::new_request_id();
+        rs41ctl::remove_file(ctl.tune_res());
+        if (!rs41ctl::write_atomic(ctl.tune_req(), "id=" + id + "\nfreq_mhz=" + rs41ctl::fmt_freq(f) + "\n")) {
+            reply(res, 500, "{\"ok\":false,\"msg\":\"요청 파일을 쓸 수 없습니다\"}");
+            return;
+        }
+        log.info("주파수 변경 요청 " + rs41ctl::fmt_freq(f) + " MHz (id=" + id + ")");
+        // 수신 데몬이 현재 세션을 멈추고 처리할 때까지 최대 ~10 초 기다린다.
+        for (int i = 0; i < 100 && !g_stop; ++i) {
+            const std::string txt = rs41ctl::read_file(ctl.tune_res());
+            if (txt.find("\"id\":\"" + id + "\"") != std::string::npos) {
+                reply(res, txt.find("\"ok\":true") != std::string::npos ? 200 : 400, txt);
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        rs41ctl::remove_file(ctl.tune_req());
+        reply(res, 504, "{\"ok\":false,\"msg\":\"수신기 서비스가 응답하지 않습니다 (rs41-receiver 가 실행 중인지 확인하세요)\"}");
     });
 
     svr.Get("/api/stream", [&](const httplib::Request&, httplib::Response& res) {

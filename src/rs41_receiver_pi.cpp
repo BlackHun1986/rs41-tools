@@ -8,6 +8,7 @@
 //   rs41_receiver_pi --freq 403.5 --output-dir /var/log/rs41-tools
 //   rs41_receiver_pi --json-file samples/sample_rs41mod.jsonl --output-dir /tmp/rs41
 
+#include "rs41_control.hpp"
 #include "rs41_rx_runtime.hpp"
 
 #include <chrono>
@@ -93,6 +94,161 @@ static int process_offline(Options& opt, FrameHandlers& h, Logger& log) {
     return 2;
 }
 
+
+// ---------------- 웹 뷰어 요청 처리 (스펙트럼 스캔 / 주파수 변경) ----------------
+// 웹 뷰어는 Airspy 를 직접 열 수 없으므로(한 번에 한 프로세스) 이 데몬이 수신 파이프라인을 멈춘 뒤
+// rs41_scan 을 실행하고, 끝나면 새 세션으로 수신을 재개한다. 새 세션이므로 잠금/스캔 타이머는 처음부터 다시 센다.
+static rs41ctl::Paths g_ctl;
+static const int kPausedForControl = 3;
+
+static bool control_pending() {
+    return g_ctl.enabled() && (rs41ctl::exists(g_ctl.scan_req()) || rs41ctl::exists(g_ctl.tune_req()));
+}
+
+static void write_rx_state(double freq_mhz, const char* state) {
+    if (!g_ctl.enabled()) return;
+    std::ostringstream o;
+    o << "{\"freq_mhz\":" << rs41ctl::fmt_freq(freq_mhz) << ",\"state\":\"" << state << "\",\"epoch\":"
+      << static_cast<long long>(std::time(nullptr)) << "}";
+    rs41ctl::write_atomic(g_ctl.rx_json(), o.str());
+}
+
+static std::string json_q(const std::string& s) {
+    std::string o = "\"";
+    for (unsigned char c : s) {
+        if (c == '"') o += "\\\"";
+        else if (c == '\\') o += "\\\\";
+        else if (c < 0x20) o += ' ';
+        else o += static_cast<char>(c);
+    }
+    return o + "\"";
+}
+
+static void write_status(const char* state, const std::string& id, const std::string& msg) {
+    rs41ctl::write_atomic(g_ctl.scan_status(),
+                          std::string("{\"state\":\"") + state + "\",\"id\":" + json_q(id) +
+                              ",\"msg\":" + json_q(msg) + ",\"epoch\":" +
+                              std::to_string(static_cast<long long>(std::time(nullptr))) + "}");
+}
+
+static void handle_tune(Options& opt, Logger& log, size_t& idx) {
+    const auto kv = rs41ctl::parse_kv(rs41ctl::read_file(g_ctl.tune_req()));
+    rs41ctl::remove_file(g_ctl.tune_req());
+    const std::string id = kv.count("id") ? kv.at("id") : "";
+    double f = 0;
+    std::string err;
+    if (!kv.count("freq_mhz") || !rs41rx::parse_freq_mhz(kv.at("freq_mhz"), f, err)) {
+        if (err.empty()) err = "freq_mhz 가 없습니다.";
+        rs41ctl::write_atomic(g_ctl.tune_res(), "{\"ok\":false,\"id\":" + json_q(id) + ",\"msg\":" + json_q(err) + "}");
+        log.warn("웹 주파수 변경 거부: " + err);
+        return;
+    }
+    f = std::round(f * 1000.0) / 1000.0;  // 1 kHz 단위
+    const double old = opt.freq_mhz;
+    opt.freq_mhz = f;
+    opt.scan.assign(1, f);
+    idx = 0;
+    std::string perr;
+    const bool persisted = rs41ctl::persist_freq(opt.config_path, f, perr);
+    std::string msg = persisted ? "설정 파일 freq= 를 저장하고 수신기를 다시 시작했습니다."
+                                : "수신기를 다시 시작했지만 설정 파일에는 저장하지 못했습니다: " + perr;
+    log.info("웹 주파수 변경: " + rs41::fmt_num(old, 3) + " → " + rs41ctl::fmt_freq(f) + " MHz  " + msg);
+    rs41ctl::write_atomic(g_ctl.tune_res(), "{\"ok\":true,\"id\":" + json_q(id) + ",\"freq_mhz\":" +
+                                                rs41ctl::fmt_freq(f) + ",\"persisted\":" +
+                                                (persisted ? "true" : "false") + ",\"msg\":" + json_q(msg) + "}");
+}
+
+static void handle_scan(Options& opt, Logger& log) {
+    const auto kv = rs41ctl::parse_kv(rs41ctl::read_file(g_ctl.scan_req()));
+    rs41ctl::remove_file(g_ctl.scan_req());
+    const std::string id = kv.count("id") ? kv.at("id") : "";
+    if (opt.sdr != "airspy") {
+        write_status("error", id, "스펙트럼 스캐너는 sdr=airspy 일 때만 지원합니다.");
+        return;
+    }
+    int gain = opt.spectrum_gain;
+    if (kv.count("gain")) {
+        try { gain = std::stoi(kv.at("gain")); } catch (...) { gain = -1; }
+    }
+    if (gain < 0 || gain > 21) {
+        write_status("error", id, "gain 은 0..21 이어야 합니다.");
+        return;
+    }
+    const bool have_tool = rs41rx::file_on_path(opt.spectrum_tool) || rs41rx::exists_file(opt.spectrum_tool);
+    if (!have_tool) {
+        write_status("error", id, "rs41_scan 을 찾을 수 없습니다 (" + opt.spectrum_tool + "). 다시 빌드/설치하세요.");
+        log.error("rs41_scan 을 찾을 수 없습니다: " + opt.spectrum_tool);
+        return;
+    }
+    using rs41rx::quote_arg;
+    std::string cmd = quote_arg(opt.spectrum_tool) + " --airspy-rx " + quote_arg(opt.airspy_rx) +
+                      " --rate " + std::to_string(opt.spectrum_rate) +
+                      " --range 400:406 --seconds " + rs41::fmt_num(opt.spectrum_capture_s, 2) +
+                      " --threshold " + rs41::fmt_num(opt.spectrum_threshold_db, 1) +
+                      " --gain-mode " + opt.airspy_gain_mode + " --gain " + std::to_string(gain) +
+                      " --lna " + std::to_string(opt.airspy_lna) + " --mixer " + std::to_string(opt.airspy_mixer) +
+                      " --vga " + std::to_string(opt.airspy_vga) +
+                      " --rx-freq " + rs41ctl::fmt_freq(opt.freq_mhz);
+    if (!opt.airspy_serial.empty()) cmd += " --serial " + quote_arg(opt.airspy_serial);
+    if (opt.airspy_bias_tee) cmd += " --bias-tee";
+    log.info("스펙트럼 스캔: 수신을 잠시 멈추고 " + std::to_string(opt.spectrum_rate / 1000) + " kS/s, gain " +
+             std::to_string(gain) + " 로 400–406 MHz 를 캡처합니다.");
+    write_status("running", id, "수신 일시 중지, 스캔 중");
+    write_rx_state(opt.freq_mhz, "scan");
+
+    ProcPipe proc;
+    std::string json_line, last_err;
+    if (!proc.start(cmd)) {
+        write_status("error", id, "rs41_scan 을 시작하지 못했습니다.");
+    } else {
+        using clock = std::chrono::steady_clock;
+        const auto t0 = clock::now();
+        while (!g_stop) {
+            std::string line;
+            bool to = false;
+            if (proc.read_line_timeout(line, 200, to)) {
+                const std::string t = rs41::trim(line);
+                if (!t.empty() && t[0] == '{') json_line = t;
+                continue;
+            }
+            if (!to) break;  // EOF
+            if (std::chrono::duration<double>(clock::now() - t0).count() > 90.0) {
+                last_err = "스캔 시간 초과 (90초)";
+                break;
+            }
+        }
+        proc.stop();
+        if (json_line.empty()) {
+            write_status("error", id, last_err.empty() ? "rs41_scan 이 결과를 내지 않았습니다." : last_err);
+            log.warn("스펙트럼 스캔 실패: " + (last_err.empty() ? std::string("결과 없음") : last_err));
+        } else if (json_line.compare(0, 11, "{\"ok\":true,") == 0) {
+            rs41ctl::write_atomic(g_ctl.scan_json(), json_line);
+            write_status("done", id, "");
+            log.info("스펙트럼 스캔 완료.");
+        } else {
+            // {"ok":false,"error":"..."}
+            std::string em = json_line;
+            const auto p = em.find("\"error\":");
+            if (p != std::string::npos) em = em.substr(p + 8);
+            write_status("error", id, em);
+            log.warn("스펙트럼 스캔 실패: " + em);
+        }
+    }
+    write_rx_state(opt.freq_mhz, "rx");
+#ifndef _WIN32
+    usleep(500000);  // Airspy 가 완전히 닫힌 뒤 수신 파이프라인이 다시 열도록
+#endif
+}
+
+// 대기 중인 요청을 처리. 처리했으면 true. (파이프라인이 멈춰 있을 때만 호출)
+static bool service_control(Options& opt, Logger& log, size_t& idx) {
+    if (!g_ctl.enabled()) return false;
+    bool did = false;
+    if (rs41ctl::exists(g_ctl.tune_req())) { handle_tune(opt, log, idx); did = true; }
+    if (rs41ctl::exists(g_ctl.scan_req())) { handle_scan(opt, log); did = true; }
+    return did;
+}
+
 static int run_pipeline_session(Options& opt, FrameHandlers& h, Logger& log, GpioLed& led,
                                 bool scanning, int dwell_s, int lock_timeout_s) {
     const bool have_sox = rs41rx::file_on_path(opt.sox) || rs41rx::exists_file(opt.sox);
@@ -104,6 +260,7 @@ static int run_pipeline_session(Options& opt, FrameHandlers& h, Logger& log, Gpi
     if (opt.dry_run) return 0;
 
     ProcPipe proc;
+    write_rx_state(opt.freq_mhz, "rx");
     if (!proc.start(cmd)) {
         log.error("수신 파이프라인을 시작하지 못했습니다.");
         led.set_state(GpioLed::Error);
@@ -117,8 +274,17 @@ static int run_pipeline_session(Options& opt, FrameHandlers& h, Logger& log, Gpi
     bool locked = false;
     bool got_eof = false;
 
+    auto last_ctl_check = clock::now();
     while (!g_stop) {
         led.tick();
+        if (g_ctl.enabled() && clock::now() - last_ctl_check > std::chrono::milliseconds(150)) {
+            last_ctl_check = clock::now();
+            if (control_pending()) {
+                log.info("웹 요청(스캔/주파수 변경)을 위해 수신을 잠시 멈춥니다.");
+                proc.stop();
+                return kPausedForControl;
+            }
+        }
         std::string line;
         bool timed_out = false;
         const bool ok = proc.read_line_timeout(line, 200, timed_out);
@@ -380,6 +546,21 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (!offline) {
+        g_ctl.dir = rs41ctl::default_control_dir(opt.control_dir, opt.output_dir);
+        if (g_ctl.enabled()) {
+            if (!rs41rx::mkdir_p(g_ctl.dir)) {
+                log.warn("제어 디렉터리를 만들 수 없어 웹 스캐너/주파수 변경을 끕니다: " + g_ctl.dir);
+                g_ctl.dir.clear();
+            } else {
+                // 이전 실행에서 남은 요청은 버린다 (오래된 스캔/주파수 변경이 재시작 때 실행되지 않도록)
+                rs41ctl::remove_file(g_ctl.scan_req());
+                rs41ctl::remove_file(g_ctl.tune_req());
+                log.info("웹 제어 디렉터리: " + g_ctl.dir);
+            }
+        }
+    }
+
     RotatingCsv csv;
     if (!opt.output_dir.empty() || !opt.csv.empty()) {
         if (!csv.configure(opt.csv, opt.output_dir, opt.csv_rotate_daily && !opt.output_dir.empty())) {
@@ -481,11 +662,16 @@ int main(int argc, char** argv) {
     log.info(scanning ? "주파수 스캔을 시작합니다." : "단일 주파수 수신을 시작합니다.");
     size_t idx = 0;
     while (!g_stop) {
-        opt.freq_mhz = opt.scan[idx % opt.scan.size()];
-        const int rc =
-            run_pipeline_session(opt, h, log, led, scanning, opt.scan_dwell_s, opt.lock_timeout_s);
+        // 웹 요청 처리: 파이프라인이 멈춰 있는 지금이 Airspy 를 쓸 수 있는 유일한 때다.
+        service_control(opt, log, idx);
         if (g_stop) break;
-        if (scanning) {
+        opt.freq_mhz = opt.scan[idx % opt.scan.size()];
+        const bool scanning_now = opt.scan.size() > 1;
+        const int rc =
+            run_pipeline_session(opt, h, log, led, scanning_now, opt.scan_dwell_s, opt.lock_timeout_s);
+        if (g_stop) break;
+        if (rc == kPausedForControl) continue;  // 같은 주파수를 새 세션으로 재개 (idx 유지)
+        if (scanning_now) {
             idx = (idx + 1) % opt.scan.size();
         } else {
             // 파이프라인 사망 시 잠시 후 재시작 (systemd 도 Restart=always)
@@ -493,7 +679,7 @@ int main(int argc, char** argv) {
                 led.set_state(GpioLed::Error);
                 log.warn("5초 후 수신을 다시 시작합니다.");
 #ifndef _WIN32
-                for (int i = 0; i < 50 && !g_stop; ++i) usleep(100000);
+                for (int i = 0; i < 50 && !g_stop && !control_pending(); ++i) usleep(100000);
 #endif
             }
         }

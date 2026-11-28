@@ -112,3 +112,26 @@ a { color: var(--accent); }
 .trend h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: #234; }
 .trend canvas { height: 180px; }
 tr.nogps td { color: #7a3b00; }
+
+/* 스펙트럼 스캐너 */
+.scanner .scan-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+.scanner .scan-head h2 { margin: 0 0 6px; }
+.scan-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.scan-btn { margin-top: 0; }
+.scan-btn[disabled] { background: #8a97a8; cursor: default; }
+.scan-opt { font-size: 13px; color: #234; user-select: none; }
+.scan-opt input[type=number] { width: 52px; padding: 3px 4px; font: inherit; }
+.scan-status { font-size: 13px; color: var(--muted); margin: 4px 0 6px; min-height: 18px; }
+.scan-status.busy { color: var(--accent); font-weight: 600; }
+.scan-status.err { color: var(--live); font-weight: 600; }
+.scan-warn { background: #fff4e0; border: 1px solid #f0c987; color: #7a4b00; border-radius: 8px; padding: 6px 10px; font-size: 12px; margin: 4px 0 8px; }
+.spec-wrap { position: relative; }
+#c-spec { height: 260px; }
+#c-wf { height: 150px; margin-top: 6px; border-radius: 6px; background: #0b1220; }
+.spec-hover { position: absolute; top: 4px; right: 14px; font-size: 11px; color: #334; background: rgba(255,255,255,.85); padding: 1px 6px; border-radius: 4px; pointer-events: none; }
+.scanner table { margin-top: 10px; }
+.scanner td.num { font-variant-numeric: tabular-nums; }
+.scanner tr.rx td { background: #fff7ea; }
+.scanner .tune-btn { margin-top: 0; padding: 4px 10px; font-size: 12px; }
+.scanner .tag { font-size: 11px; color: var(--accent2); font-weight: 700; margin-left: 6px; }
+.scan-note { color: var(--muted); font-size: 11px; padding: 6px 0 4px; }

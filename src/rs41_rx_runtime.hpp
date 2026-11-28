@@ -302,12 +302,36 @@ struct Options {
     int airspy_mixer = 10;                 // manual: 0..15
     int airspy_vga = 10;                   // manual: 0..15
     bool airspy_bias_tee = false;          // 기본 꺼짐 (안테나/LNA 가 DC 를 받는다!)
+
+    // --- 웹 스펙트럼 스캐너 / 주파수 변경 (rs41_receiver_pi 가 요청 파일을 처리) ---
+    std::string control_dir;               // 웹 뷰어와 주고받는 제어 파일 디렉터리 (기본: output_dir/ctl)
+    int spectrum_gain = 5;                 // 스캔 캡처용 airspy 이득 (sensitivity/linearity 0..21). 수신 이득과 별개
+    int spectrum_rate = 10000000;          // 스캔 샘플율 (10 MSPS 면 중심 2개로 400–406 MHz 를 덮음)
+    double spectrum_capture_s = 0.5;       // 중심 주파수당 캡처 시간
+    double spectrum_threshold_db = 8.0;    // 잡음 바닥 위 이 값 이상이면 신호로 표시
+    std::string spectrum_tool = "rs41_scan";
 };
 
 // Airspy 설정 검증. 문제가 있으면 한국어 메시지를 err 로 돌려준다.
 inline bool validate_sdr_options(const Options& opt, std::string& err) {
     if (opt.sdr != "rtlsdr" && opt.sdr != "airspy") {
         err = "sdr 은 rtlsdr 또는 airspy 여야 합니다: " + opt.sdr;
+        return false;
+    }
+    if (opt.spectrum_gain < 0 || opt.spectrum_gain > 21) {
+        err = "spectrum_gain 은 0..21 이어야 합니다.";
+        return false;
+    }
+    if (opt.spectrum_rate != 2500000 && opt.spectrum_rate != 10000000) {
+        err = "spectrum_rate 는 2500000 또는 10000000 이어야 합니다.";
+        return false;
+    }
+    if (!(opt.spectrum_capture_s >= 0.1 && opt.spectrum_capture_s <= 5.0)) {
+        err = "spectrum_capture_s 는 0.1..5 초여야 합니다.";
+        return false;
+    }
+    if (!(opt.spectrum_threshold_db >= 3.0 && opt.spectrum_threshold_db <= 40.0)) {
+        err = "spectrum_threshold_db 는 3..40 이어야 합니다.";
         return false;
     }
     if (opt.sdr != "airspy") return true;
@@ -515,6 +539,30 @@ inline bool apply_config_kv(Options& opt, const std::string& key0, const std::st
         opt.sdr = rs41::to_lower(val);
         return true;
     }
+    if (key == "control_dir" || key == "control-dir") {
+        opt.control_dir = val;
+        return true;
+    }
+    if (key == "spectrum_gain") {
+        opt.spectrum_gain = std::stoi(val);
+        return true;
+    }
+    if (key == "spectrum_rate") {
+        opt.spectrum_rate = std::stoi(val);
+        return true;
+    }
+    if (key == "spectrum_capture_s") {
+        opt.spectrum_capture_s = std::stod(val);
+        return true;
+    }
+    if (key == "spectrum_threshold_db") {
+        opt.spectrum_threshold_db = std::stod(val);
+        return true;
+    }
+    if (key == "spectrum_tool") {
+        opt.spectrum_tool = val;
+        return true;
+    }
     if (key == "airspy_rx" || key == "airspy-rx") {
         opt.airspy_rx = val;
         return true;
@@ -645,6 +693,12 @@ inline bool apply_cli_sdr_option(const std::string& a, NextFn next, Options& opt
     else if (a == "--airspy-mixer") opt.airspy_mixer = std::stoi(next());
     else if (a == "--airspy-vga") opt.airspy_vga = std::stoi(next());
     else if (a == "--airspy-bias-tee") opt.airspy_bias_tee = true;
+    else if (a == "--control-dir") opt.control_dir = next();
+    else if (a == "--spectrum-gain") opt.spectrum_gain = std::stoi(next());
+    else if (a == "--spectrum-rate") opt.spectrum_rate = std::stoi(next());
+    else if (a == "--spectrum-capture-s") opt.spectrum_capture_s = std::stod(next());
+    else if (a == "--spectrum-threshold-db") opt.spectrum_threshold_db = std::stod(next());
+    else if (a == "--spectrum-tool") opt.spectrum_tool = next();
     else return false;
     return true;
 }
