@@ -94,3 +94,21 @@ a { color: var(--accent); }
   .xdata-grid { grid-template-columns: 1fr; }
   .xdata-head { flex-direction: column; }
 }
+
+/* GPS 상태 배너: 위치를 못 받는 동안 눈에 띄게 */
+.gps-banner { border-radius: 12px; padding: 12px 16px; border: 2px solid transparent; box-shadow: var(--shadow); }
+.gps-banner[hidden] { display: none; }
+.gps-banner .gps-title { font-size: 20px; font-weight: 800; letter-spacing: -.02em; }
+.gps-banner .gps-sub { font-size: 13px; margin-top: 3px; }
+.gps-banner.nogps { background: #fff1e0; border-color: #e67e22; color: #7a3b00; }
+.gps-banner.nogps .gps-title::before { content: "\26A0\FE0F  "; }
+.gps-banner.ok { background: #e6f6ee; border-color: #3dce7a; color: #14573a; }
+.gps-banner.ok .gps-title { font-size: 15px; }
+.stat.gps-bad { border-color: #e67e22; background: #fff1e0; }
+.stat.gps-bad .v { color: #b34700; }
+.stat.gps-ok .v { color: var(--ok); }
+.trend-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+@media (max-width: 980px) { .trend-grid { grid-template-columns: 1fr; } }
+.trend h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; color: #234; }
+.trend canvas { height: 180px; }
+tr.nogps td { color: #7a3b00; }

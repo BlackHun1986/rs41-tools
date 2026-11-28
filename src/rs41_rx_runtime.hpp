@@ -6,6 +6,7 @@
 
 #include "iq_decimator.hpp"
 #include "rs41_common.hpp"
+#include "rs41_nogps.hpp"
 #include "xdata.hpp"
 
 #include <atomic>
@@ -268,6 +269,8 @@ struct Options {
     bool iq = false;  // Pi 빌드는 기본 true
     bool jsnsubfrm = false;
     bool invert = false;
+    // GPS 를 못 잡은 프레임(JSON 없음)도 rs41mod 텍스트(-vv)에서 복원해 내보낸다. nogps_frames=0 이면 끔.
+    bool nogps_frames = true;
     bool dry_run = false;
     std::string csv;
     std::string wav;
@@ -388,7 +391,9 @@ inline std::vector<std::string> airspy_rx_args(const Options& opt) {
 }
 
 inline std::string decoder_args(const Options& opt) {
+    // -vv: GPS 없는 프레임을 텍스트 줄(배터리 포함)로 복원하기 위해 필요. JSON 줄은 그대로 나온다.
     std::string a = "--ptu2 --json";
+    if (opt.nogps_frames) a += " -vv";
     if (opt.jsnsubfrm) a += " --jsnsubfrm1";
     if (opt.invert) a += " -i";
     return a;
@@ -566,6 +571,10 @@ inline bool apply_config_kv(Options& opt, const std::string& key0, const std::st
     }
     if (key == "invert") {
         opt.invert = parse_bool(val, false);
+        return true;
+    }
+    if (key == "nogps_frames" || key == "nogps-frames") {
+        opt.nogps_frames = parse_bool(val, true);
         return true;
     }
     if (key == "csv") {
@@ -999,7 +1008,11 @@ public:
             return false;
         }
         acc_.append(buf, static_cast<size_t>(n));
-        return extract_line(line);
+        if (extract_line(line)) return true;
+        // 아직 줄이 완성되지 않았다 (rs41mod 는 stdout 을 버퍼링하지 않아 한 줄이 여러 조각으로 온다).
+        // EOF 가 아니므로 호출자가 종료로 오해하지 않게 timed_out 으로 알린다.
+        timed_out = true;
+        return false;
 #endif
     }
 
@@ -1073,15 +1086,53 @@ struct FrameHandlers {
     UdpSender* udp = nullptr;
     Logger* log = nullptr;
     bool echo_live = true;
+    bool nogps = true;  // GPS 없는 프레임 복원 (Options::nogps_frames)
+    rs41::NoGpsTracker tracker;
     int decoded = 0;
+    int decoded_nogps = 0;
     int ignored = 0;
 };
 
-// JSON 한 줄을 처리. 프레임이면 true.
+// 프레임 한 개를 로그/CSV/UDP 로 내보낸다. json_line 이 비어 있으면 GPS 없는 프레임으로 보고 JSON 을 만든다.
+inline void emit_frame(rs41::Telemetry& tel, const std::string& json_line, FrameHandlers& h) {
+    rs41::fill_xdata_fields(tel);
+    std::string live = format_live(tel);
+    if (!tel.gps_valid) live += "  [GPS 없음]";
+    if (h.echo_live) {
+        std::cout << live << "\n";
+        std::cout.flush();
+    }
+    if (h.log) h.log->info(live);
+    if (h.csv) h.csv->write(tel);
+    if (h.udp) {
+        h.udp->send_json_line(json_line.empty() ? rs41::nogps_json_line(tel) : json_line);
+        h.udp->send_csv_line(tel);
+    }
+    ++h.decoded;
+    if (!tel.gps_valid) ++h.decoded_nogps;
+}
+
+// 대기 중인 GPS 없는 프레임을 내보낸다. force 면 즉시, 아니면 400 ms 이상 지난 것만. 내보냈으면 true.
+inline bool flush_nogps(FrameHandlers& h, bool force) {
+    std::vector<rs41::Telemetry> done;
+    h.tracker.flush_due(done, force);
+    for (auto& t : done) emit_frame(t, "", h);
+    return !done.empty();
+}
+
+// 디코더 출력 한 줄을 처리. 프레임을 내보냈으면 true (JSON 프레임이거나 GPS 없는 프레임).
 inline bool handle_decoder_line(const std::string& raw, FrameHandlers& h) {
     const std::string tline = rs41::trim(raw);
     if (tline.empty()) return false;
     if (tline[0] != '{') {
+        if (h.nogps) {
+            std::vector<rs41::Telemetry> done;
+            const bool consumed = h.tracker.feed_text(tline, done);
+            for (auto& t : done) emit_frame(t, "", h);
+            if (consumed) return !done.empty();
+        }
+        // -vv 가 내는 프레임/덤프 줄은 저널에 남기지 않는다 (초당 여러 줄).
+        if (rs41::is_frame_text_line(tline)) return false;
         if (h.log) h.log->info(tline);
         else std::cerr << tline << "\n";
         return false;
@@ -1091,19 +1142,8 @@ inline bool handle_decoder_line(const std::string& raw, FrameHandlers& h) {
         ++h.ignored;
         return false;
     }
-    rs41::fill_xdata_fields(tel);
-    const std::string live = format_live(tel);
-    if (h.echo_live) {
-        std::cout << live << "\n";
-        std::cout.flush();
-    }
-    if (h.log) h.log->info(live);
-    if (h.csv) h.csv->write(tel);
-    if (h.udp) {
-        h.udp->send_json_line(tline);
-        h.udp->send_csv_line(tel);
-    }
-    ++h.decoded;
+    h.tracker.drop_frame(tel.frame);  // JSON(GPS 있음) 이 이 프레임을 이미 줬다
+    emit_frame(tel, tline, h);
     return true;
 }
 

@@ -87,6 +87,9 @@ static std::string point_json(const rs41::Telemetry& t) {
       << ",\"snr\":" << json_num(t.snr, 1)
       << ",\"vel_v\":" << json_num(t.vel_v, 1)
       << ",\"freq_mhz\":" << json_num(t.freq_mhz, 3)
+      << ",\"gps_valid\":" << (t.gps_valid ? "true" : "false")
+      << ",\"sats\":" << json_int(t.sats)
+      << ",\"batt\":" << json_num(t.batt_v, 2)
       << ",\"aux\":\"" << json_escape(t.aux_data) << "\""
       << ",\"xdata_ids\":\"" << json_escape(t.xdata_ids) << "\""
       << ",\"xdata\":";
@@ -159,7 +162,21 @@ static std::string xdata_latest_json(const std::vector<rs41::Telemetry>& rows) {
 static std::string status_from_rows(const std::vector<rs41::Telemetry>& rows,
                                     const std::string& source, bool live) {
     rs41::Telemetry t;
-    if (!rows.empty()) t = rows.back();
+    if (!rows.empty()) {
+        t = rows.back();
+        // 온도/습도/기압/배터리는 프레임마다 빠질 수 있으므로(PTU 보정 전, CRC 오류 등)
+        // 같은 존데의 최근 프레임 값으로 채운다. 위치/고도/GPS 상태는 마지막 프레임 그대로.
+        const size_t n = rows.size();
+        for (size_t k = 1; k < 16 && k < n; ++k) {
+            const auto& r = rows[n - 1 - k];
+            if (r.serial != t.serial) break;
+            if (!std::isfinite(t.temp) && std::isfinite(r.temp)) t.temp = r.temp;
+            if (!std::isfinite(t.humidity) && std::isfinite(r.humidity)) t.humidity = r.humidity;
+            if (!std::isfinite(t.pressure) && std::isfinite(r.pressure)) t.pressure = r.pressure;
+            if (!std::isfinite(t.batt_v) && std::isfinite(r.batt_v)) t.batt_v = r.batt_v;
+            if (!std::isfinite(t.freq_mhz) && std::isfinite(r.freq_mhz)) t.freq_mhz = r.freq_mhz;
+        }
+    }
     std::ostringstream o;
     o << "{\"serial\":\"" << json_escape(t.serial) << "\""
       << ",\"freq_mhz\":" << json_num(t.freq_mhz, 3)
@@ -172,6 +189,10 @@ static std::string status_from_rows(const std::vector<rs41::Telemetry>& rows,
       << ",\"temp\":" << json_num(t.temp, 1)
       << ",\"humidity\":" << json_num(t.humidity, 1)
       << ",\"pressure\":" << json_num(t.pressure, 2)
+      << ",\"gps_valid\":" << (!rows.empty() && t.gps_valid ? "true" : "false")
+      << ",\"sats\":" << json_int(t.sats)
+      << ",\"batt\":" << json_num(t.batt_v, 2)
+      << ",\"has_data\":" << (rows.empty() ? "false" : "true")
       << ",\"source\":\"" << json_escape(source) << "\""
       << ",\"live\":" << (live ? "true" : "false")
       << "}";

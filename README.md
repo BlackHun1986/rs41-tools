@@ -371,6 +371,17 @@ cmake -S . -B build-aarch64 -DCMAKE_TOOLCHAIN_FILE=raspberrypi/toolchain-aarch64
 cmake --build build-aarch64 -j
 ```
 
+### GPS 없이 받은 프레임 (실내 시험 등)
+
+`rs41mod --json` 은 **GPS 위치·시각이 CRC 까지 맞을 때만** JSON 을 내보냅니다. 존데를 실내에 두면 센서값(온도·습도·배터리)은 복호돼도 GPS 가 잡히지 않아 JSON 이 하나도 나오지 않습니다. 그래서 수신기는 기본으로 rs41mod 에 `-vv` 를 붙이고, 텍스트 출력에서 프레임을 직접 복원합니다.
+
+- 일련번호, 프레임 번호, 온도, 습도, 기압(있으면), 배터리 전압, 송신 주파수, 존데 종류, 버스트 타이머, XDATA(`# xdata =` 줄) 를 내보냅니다. `sats=0`, `gps_valid=false` 입니다.
+- CSV 의 `lat`/`lon`/`alt` 는 비어 있습니다. 웹 뷰어는 상단에 주황색 **"GPS 수신 안 됨 (위성 0개)"** 안내와 `GPS 없음` 카드를 보여 주고, 온도·습도·배터리를 시간 축 그래프로 그립니다. GPS 가 잡히면 같은 자리에 녹색 **"GPS 수신 중 (위성 N개)"** 로 바뀌고 고도·위치 그래프가 채워집니다.
+- GPS 가 잡힌 프레임은 JSON 한 번만 사용합니다(텍스트와 중복되지 않음). CRC 오류 프레임은 버립니다.
+- 복호되는 프레임이 계속 들어오면 GPS 가 없어도 "잠금" 으로 봐서 파이프라인을 재시작하거나 스캔을 재개하지 않습니다.
+- 끄려면 설정 파일에 `nogps_frames=0` (rs41mod 를 `-vv` 없이 실행하고 JSON 만 사용).
+- 시험용 입력 `tests/data/nogps_rs41mod_vv.txt` 는 실제 RS41 (GPS 미수신, 실내) 을 `rs41mod -vv --json --ptu2` 로 받은 출력이고, `bash tests/test_nogps.sh` 가 이 파일과 조각난 출력 등을 확인합니다.
+
 ### 유선 LAN 에서 웹 뷰어 열기
 
 1. 파이와 PC 를 **같은 공유기**에 이더넷으로 연결하거나, 교차/일반 기가비트 케이블로 **직접 연결**합니다.
@@ -398,6 +409,8 @@ bash tests/smoke.sh
 ```
 
 스크립트는 합성 샘플로 분석기·JSON 파싱·CSV 왕복·주파수 검증·XDATA 덤프를 확인합니다. 실제 RTL-SDR 과 라디오존데 신호는 필요하지 않습니다.
+
+GPS 없음 시험 (`tests/test_nogps.sh`, `smoke.sh` 가 함께 실행)은 위 "GPS 없이 받은 프레임" 절을 참고하세요.
 
 Airspy 경로 시험 (`tests/test_airspy_pipeline.sh`, `smoke.sh` 가 함께 실행):
 

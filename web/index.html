@@ -21,6 +21,10 @@
       <a class="btn" id="dl" href="#" style="display:none">CSV 다운로드</a>
     </aside>
     <div class="main">
+      <div class="gps-banner" id="gps-banner" hidden>
+        <div class="gps-title" id="gps-title"></div>
+        <div class="gps-sub" id="gps-sub"></div>
+      </div>
       <div class="status-grid">
         <div class="stat"><div class="k">일련번호</div><div class="v" id="v-serial">—</div></div>
         <div class="stat"><div class="k">주파수</div><div class="v" id="v-freq">—</div></div>
@@ -31,8 +35,19 @@
         <div class="stat"><div class="k">온도</div><div class="v" id="v-temp">—</div></div>
         <div class="stat"><div class="k">습도</div><div class="v" id="v-rh">—</div></div>
         <div class="stat"><div class="k">기압</div><div class="v" id="v-pres">—</div></div>
+        <div class="stat"><div class="k">배터리</div><div class="v" id="v-batt">—</div></div>
+        <div class="stat" id="stat-gps"><div class="k">GPS</div><div class="v" id="v-gps">—</div></div>
+        <div class="stat"><div class="k">위성</div><div class="v" id="v-sats">—</div></div>
         <div class="stat"><div class="k">위치</div><div class="v" id="v-pos" style="font-size:14px">—</div></div>
       </div>
+      <section class="card" id="trend-card">
+        <h2>온도 · 습도 · 배터리 (시간 추이)</h2>
+        <div class="trend-grid">
+          <div class="trend"><h3>온도 (°C)</h3><canvas id="c-t-time"></canvas></div>
+          <div class="trend"><h3>상대습도 (%)</h3><canvas id="c-rh-time"></canvas></div>
+          <div class="trend"><h3>배터리 (V)</h3><canvas id="c-batt-time"></canvas></div>
+        </div>
+      </section>
       <div class="charts">
         <section class="card">
           <h2>고도-온도 프로파일</h2>
@@ -76,7 +91,7 @@
           <h2>최근 프레임</h2>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>시각</th><th>프레임</th><th>고도</th><th>온도</th><th>습도</th><th>기압</th><th>XDATA ID</th></tr></thead>
+              <thead><tr><th>시각</th><th>프레임</th><th>GPS</th><th>고도</th><th>온도</th><th>습도</th><th>기압</th><th>배터리</th><th>XDATA ID</th></tr></thead>
               <tbody id="frames"></tbody>
             </table>
           </div>

@@ -34,7 +34,7 @@
     if (!pts.length) {
       ctx.fillStyle = "#5c6b7a";
       ctx.font = "13px sans-serif";
-      ctx.fillText("데이터 없음", pad.l, h / 2);
+      ctx.fillText((opts && opts.emptyText) || "데이터 없음", pad.l, h / 2);
       return;
     }
     let xmin = Math.min(...pts.map(p => p.x)), xmax = Math.max(...pts.map(p => p.x));
@@ -116,7 +116,7 @@
     if (opts && opts.xlabel) ctx.fillText(opts.xlabel, pad.l + iw / 2, h - 8);
   }
 
-  function drawMap(canvas, pts) {
+  function drawMap(canvas, pts, emptyText) {
     const ctx = canvas.getContext("2d");
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.clientWidth, h = canvas.clientHeight;
@@ -128,7 +128,7 @@
     const valid = pts.filter(p => Number.isFinite(p.lat) && Number.isFinite(p.lon));
     if (valid.length < 1) {
       ctx.fillStyle = "#5c6b7a"; ctx.font = "13px sans-serif";
-      ctx.fillText("위치 데이터 없음", 16, h / 2);
+      ctx.fillText(emptyText || "위치 데이터 없음", 16, h / 2);
       return;
     }
     const lats = valid.map(p => p.lat), lons = valid.map(p => p.lon);
@@ -277,6 +277,31 @@
     setText("v-temp", fmt(st.temp, 1, "°C"));
     setText("v-rh", fmt(st.humidity, 1, "%"));
     setText("v-pres", fmt(st.pressure, 1, "hPa"));
+    setText("v-batt", fmt(st.batt, 1, "V"));
+    const hasData = st.has_data !== false && (st.serial || st.frame != null);
+    const gpsOk = hasData && st.gps_valid === true;
+    const sats = (st.sats != null && st.sats >= 0) ? st.sats : 0;
+    setText("v-sats", hasData ? String(sats) + "개" : "—");
+    setText("v-gps", !hasData ? "—" : (gpsOk ? "수신 중" : "GPS 없음"));
+    const sg = $("#stat-gps");
+    if (sg) { sg.classList.toggle("gps-bad", hasData && !gpsOk); sg.classList.toggle("gps-ok", gpsOk); }
+    const banner = $("#gps-banner");
+    if (banner) {
+      if (!hasData) {
+        banner.hidden = true;
+      } else if (gpsOk) {
+        banner.hidden = false;
+        banner.className = "gps-banner ok";
+        setText("gps-title", "GPS 수신 중 (위성 " + sats + "개)");
+        setText("gps-sub", "");
+      } else {
+        banner.hidden = false;
+        banner.className = "gps-banner nogps";
+        setText("gps-title", "GPS 수신 안 됨 (위성 " + sats + "개)");
+        setText("gps-sub", "위치·고도 없이 온도·습도·배터리 등만 수신 중입니다. 존데를 하늘이 트인 창가나 야외로 옮기면 몇 분 안에 GPS 를 잡고 이 표시가 사라집니다.");
+      }
+    }
+    state.nogps = hasData && !gpsOk;
     setText("v-pos", (st.lat != null && st.lon != null)
       ? Number(st.lat).toFixed(5) + ", " + Number(st.lon).toFixed(5) : "—");
     const badge = $("#live-badge");
@@ -299,10 +324,18 @@
       .map(p => ({ x: p.humidity, y: p.alt, down: pts.indexOf(p) > ib }));
     const aseries = pts.filter(p => Number.isFinite(p.alt) && Number.isFinite(unixOf(p.timestamp)))
       .map(p => ({ x: unixOf(p.timestamp), y: p.alt, down: pts.indexOf(p) > ib }));
-    drawChart($("#c-temp"), tseries, { xlabel: "온도 (°C)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"] });
-    drawChart($("#c-hum"), hseries, { xlabel: "상대습도 (%)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"] });
-    drawChart($("#c-time"), aseries, { xlabel: "시각 (UTC)", yMin0: true, xTime: true, split: true, colors: ["#1f4e8c", "#d35400"] });
-    drawMap($("#c-map"), pts);
+    const noAlt = state.nogps ? "GPS 없음 — 고도 데이터 없음" : "데이터 없음";
+    drawChart($("#c-temp"), tseries, { xlabel: "온도 (°C)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
+    drawChart($("#c-hum"), hseries, { xlabel: "상대습도 (%)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
+    drawChart($("#c-time"), aseries, { xlabel: "시각 (UTC)", yMin0: true, xTime: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
+    drawMap($("#c-map"), pts, state.nogps ? "GPS 없음 — 위치 데이터 없음" : "위치 데이터 없음");
+    // GPS/고도와 무관한 시간 추이: 온도 / 습도 / 배터리
+    const trend = (key) => pts.filter(p => Number.isFinite(p[key]) && Number.isFinite(unixOf(p.timestamp)))
+      .map(p => ({ x: unixOf(p.timestamp), y: p[key] }));
+    const tOpts = (label) => ({ xlabel: label, xTime: true, colors: ["#1f4e8c"], emptyText: "아직 값 없음" });
+    drawChart($("#c-t-time"), trend("temp"), tOpts("시각 (UTC)"));
+    drawChart($("#c-rh-time"), trend("humidity"), tOpts("시각 (UTC)"));
+    drawChart($("#c-batt-time"), trend("batt"), tOpts("시각 (UTC)"));
     renderXdataSection(data);
 
     const xd = data.xdata || [];
@@ -316,9 +349,10 @@
     const tb = $("#frames");
     const recent = pts.slice(-40).reverse();
     tb.innerHTML = recent.map(p =>
-      "<tr><td>" + escapeHtml(p.timestamp || "") + "</td><td>" + (p.frame != null ? p.frame : "") +
+      '<tr' + (p.gps_valid === false ? ' class="nogps"' : '') + "><td>" + escapeHtml(p.timestamp || "") + "</td><td>" + (p.frame != null ? p.frame : "") +
+      "</td><td>" + (p.gps_valid === false ? "없음" : "정상") +
       "</td><td>" + fmt(p.alt, 1) + "</td><td>" + fmt(p.temp, 1) + "</td><td>" + fmt(p.humidity, 1) +
-      "</td><td>" + fmt(p.pressure, 1) + "</td><td>" + escapeHtml(p.xdata_ids || "") + "</td></tr>"
+      "</td><td>" + fmt(p.pressure, 1) + "</td><td>" + fmt(p.batt, 1) + "</td><td>" + escapeHtml(p.xdata_ids || "") + "</td></tr>"
     ).join("");
 
     const dl = $("#dl");

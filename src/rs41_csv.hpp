@@ -215,6 +215,7 @@ inline CsvLoad load_radiosonde_csv(const std::string& path) {
             continue;
         }
         apply_sentinel_fields(t);
+        t.gps_valid = valid_lat(t.lat) && valid_lon(t.lon);
         if (!t.aux_data.empty()) fill_xdata_fields(t);
         if (!valid_alt(t.alt) && !valid_temp(t.temp) && t.timestamp.empty() && t.serial.empty()) {
             ++result.skipped;

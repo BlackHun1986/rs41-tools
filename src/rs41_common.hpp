@@ -59,6 +59,8 @@ struct Telemetry {
     double snr = NAN;
     int f_error_hz = 0;
     int sats = -1;
+    // GPS 위치를 받았는지. false 면 lat/lon/alt 는 비어 있고 sats 는 0 (실내 등에서 GPS 미수신).
+    bool gps_valid = false;
     double batt_v = NAN;
     std::string burst_timer;  // HH:MM:SS 또는 빈 문자열
     int bt_seconds = -1;
@@ -459,6 +461,9 @@ inline bool telemetry_from_rs41mod_json(const std::string& line, Telemetry& t) {
     if (t.aux_data == "-1" || t.aux_data == "-") t.aux_data.clear();
 
     apply_sentinel_fields(t);
+    bool gv = false;
+    if (json_get_bool(s, "gps_valid", gv)) t.gps_valid = gv;
+    else t.gps_valid = valid_lat(t.lat) && valid_lon(t.lon);
     return !t.serial.empty() || t.frame >= 0;
 }
 

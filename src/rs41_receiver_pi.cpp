@@ -86,6 +86,7 @@ static int process_offline(Options& opt, FrameHandlers& h, Logger& log) {
         while (!g_stop && std::getline(in, line)) {
             rs41rx::handle_decoder_line(line, h);
         }
+        rs41rx::flush_nogps(h, true);
         log.info("수신 종료. 디코딩된 프레임: " + std::to_string(h.decoded));
         return h.decoded > 0 ? 0 : 1;
     }
@@ -96,6 +97,7 @@ static int run_pipeline_session(Options& opt, FrameHandlers& h, Logger& log, Gpi
                                 bool scanning, int dwell_s, int lock_timeout_s) {
     const bool have_sox = rs41rx::file_on_path(opt.sox) || rs41rx::exists_file(opt.sox);
     std::string note;
+    h.tracker.default_freq_mhz = opt.freq_mhz;
     const std::string cmd = rs41rx::build_pipeline(opt, have_sox && opt.force_sox, note);
     log.info(note);
     log.info("주파수 " + rs41::fmt_num(opt.freq_mhz, 6) + " MHz  명령: " + cmd);
@@ -120,6 +122,13 @@ static int run_pipeline_session(Options& opt, FrameHandlers& h, Logger& log, Gpi
         std::string line;
         bool timed_out = false;
         const bool ok = proc.read_line_timeout(line, 200, timed_out);
+        // GPS 없이 복호되는 프레임도 "잠김" 으로 센다 (스캔 중 주파수를 옮기거나 잠금 시간 초과로 끊지 않도록).
+        const bool nogps_due = rs41rx::flush_nogps(h, false);
+        if (nogps_due) {
+            locked = true;
+            last_frame = clock::now();
+            led.set_state(GpioLed::Locked);
+        }
         if (ok) {
             if (rs41rx::handle_decoder_line(line, h)) {
                 locked = true;
@@ -151,6 +160,7 @@ static int run_pipeline_session(Options& opt, FrameHandlers& h, Logger& log, Gpi
             }
         }
     }
+    rs41rx::flush_nogps(h, true);
     proc.stop();
     if (got_eof && !g_stop && !scanning) {
         log.warn("파이프라인이 종료되었습니다.");
@@ -400,6 +410,8 @@ int main(int argc, char** argv) {
     h.udp = udp.ready() ? &udp : nullptr;
     h.log = &log;
     h.echo_live = true;
+    h.nogps = opt.nogps_frames;
+    h.tracker.default_freq_mhz = opt.freq_mhz;
 
     if (!opt.json_file.empty()) {
         return process_offline(opt, h, log);
