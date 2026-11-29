@@ -10,6 +10,7 @@
 //   비행 중 GPS 가 lost_s(기본 600초) 넘게 끊기면 끊기기 직전 프레임에서 "신호 끊김" 으로 닫는다.
 //   위성 수가 0 인 프레임은 GPS 없음으로 본다 (실내에서 RS41 이 얼어붙은 옛 위치를 계속 보내는 경우).
 //   발사 지점보다 min_ascent_m(기본 100 m) 이상 올라가지 않은 "비행" 은 버린다 (실내 GPS 고도 흔들림).
+//   max_climb_ms(기본 40 m/s)보다 빠른 상승은 세지 않는다 (실내 GPS 가 혼자 초속 80 m 로 "올라가는" 경우).
 //
 // EDT 열은 아래 kEdtColumns 표에 한 줄씩 있다. 순서/선택은 edt_columns=키,키,... 로 바꾼다.
 #pragma once
@@ -31,6 +32,7 @@ struct Config {
     double gap_s = 60.0;        // 이보다 긴 GPS 빈틈은 연속으로 보지 않음
     double lost_s = 600.0;      // 비행 중 이보다 긴 GPS 빈틈이면 비행을 닫음 (flight_lost_s)
     double min_ascent_m = 100;  // 발사 지점 대비 이만큼 오르지 않으면 비행으로 치지 않음 (flight_min_ascent_m)
+    double max_climb_ms = 40;   // 이보다 빠른 "상승" 은 GPS 오류로 보고 세지 않음 (flight_max_climb_ms; 풍선은 5–8 m/s)
     std::vector<std::string> columns;  // 비면 기본 열
     std::string missing = "-";  // 값이 없을 때
     std::string sep = "\t";     // 열 구분자 (edt_separator=tab|space|comma|semicolon)
@@ -92,8 +94,9 @@ inline std::vector<Flight> detect_flights(const std::vector<rs41::Telemetry>& ro
                 rises = falls = 0;
                 continue;
             }
+            const bool rise = b.alt > a.alt && (cfg.max_climb_ms <= 0 || (b.alt - a.alt) / dt <= cfg.max_climb_ms);
             if (!in_flight) {
-                if (b.alt > a.alt) {
+                if (rise) {
                     if (rises == 0) run_start = v[k - 1];
                     if (++rises >= N) {
                         in_flight = true;
@@ -318,6 +321,10 @@ inline bool apply_config_key(Config& c, const std::string& k, const std::string&
         return true;
     }
     if (k == "edt_missing" || k == "edt-missing") { c.missing = v; return true; }
+    if (k == "flight_max_climb_ms" || k == "flight-max-climb-ms") {
+        try { c.max_climb_ms = std::stod(v); } catch (...) {}
+        return true;
+    }
     if (k == "flight_lost_s" || k == "flight-lost-s") {
         try { c.lost_s = std::stod(v); } catch (...) {}
         return true;

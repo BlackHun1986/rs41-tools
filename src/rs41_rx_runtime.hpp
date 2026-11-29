@@ -730,7 +730,7 @@ inline bool apply_config_kv(Options& opt, const std::string& key0, const std::st
         std::string k2 = key;
         for (auto& ch : k2) if (ch == '-') ch = '_';
         if (k2 == "flight_detect_frames" || k2 == "flight_end" || k2 == "flight_gap_s" ||
-            k2 == "flight_lost_s" || k2 == "flight_min_ascent_m" ||
+            k2 == "flight_lost_s" || k2 == "flight_min_ascent_m" || k2 == "flight_max_climb_ms" ||
             k2 == "edt_enabled" || k2 == "edt_columns" || k2 == "edt_missing" || k2 == "edt_separator") {
             return true;
         }

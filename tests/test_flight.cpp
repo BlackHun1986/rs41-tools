@@ -71,6 +71,11 @@ int main() {
     }
     f = rs41flight::detect_flights(r4, c);
     EXPECT(!f.empty() && f[0].lost && f[0].end == 49, "GPS 끊김으로 닫힘");
+    // GPS 오류: 초속 80 m "상승" 은 세지 않음
+    std::vector<double> fast;
+    for (int i = 0; i < 40; ++i) fast.push_back(100 + 80.0 * i);
+    for (int i = 0; i < 20; ++i) fast.push_back(3200 - 10.0 * i);
+    EXPECT(rs41flight::detect_flights(make(fast), c).empty(), "80 m/s 상승은 비행 아님");
     EXPECT(std::abs(rs41flight::dewpoint_c(20, 50) - 9.26) < 0.1, "이슬점");
     EXPECT(std::abs(rs41flight::geopotential_m(10000, 45) - 9984.3) < 5, "지오퍼텐셜");
     if (fail) { std::cerr << "실패: " << fail << "\n"; return 1; }

@@ -447,6 +447,7 @@ cmake --build build-aarch64 -j
 - **끝**: 비행 중 고도가 N 프레임 연속으로 내려가면 그 시점(N 번째 하강 프레임)에서 끝 (`flight_end=peak` 이면 최고점). 아직 내려가지 않았으면 “기록 중” 으로 계속 갱신합니다.
 - 위성 수가 0 인 프레임은 GPS 없음으로 봅니다 (실내에서 RS41 이 얼어붙은 옛 위치를 계속 보내는 경우가 있음).
 - 발사 지점보다 `flight_min_ascent_m` (기본 100 m) 이상 오르지 않은 “비행” 은 버립니다 (실내 GPS 고도가 10번 연속 오르는 흔들림). 0 이면 끔.
+- `flight_max_climb_ms` (기본 40 m/s)보다 빠른 상승은 세지 않습니다 (실내 RS41 GPS 가 혼자 초속 80 m 로 76 km 까지 “올라간” 기록이 실제로 있음).
 - 비행 중 GPS 가 `flight_lost_s` (기본 600초) 넘게 끊기면 끊기기 직전에서 “신호 끊김” 으로 닫습니다.
 - GPS 프레임 사이가 `flight_gap_s` (기본 60초)보다 벌어지면 연속 횟수를 다시 셉니다. GPS 없는 프레임도 비행 구간 안이면 EDT 에 넣고 위치/고도 칸은 `edt_missing` (기본 `-`).
 - 형식은 Vaisala MW41 EDT 텍스트 내보내기를 본뜸: 머리말(`이름<탭>값`: 시리얼, 형식, 주파수, 발사 시각/위치, 최고 고도, 끝, 상태), 빈 줄, 열 이름 줄, 단위 줄, 데이터. 기본 열: `Elapsed time (s)`, `TimeUTC`, `P (hPa)`, `Temp (degC)`, `RH (%)`, `Dewp (degC, Magnus)`, `Speed (m/s)`, `Dir (deg, 바람이 불어오는 방향 = 진행 방향+180)`, `Ecomp`, `Ncomp (m/s)`, `HeightMSL (m, GPS)`, `GeoPot (gpm)`, `Lat`, `Lon`, `AscRate (m/s)`. 순서/선택은 `edt_columns=`, 구분자는 `edt_separator=`. 열 정의는 `src/rs41_flight.hpp` 의 `edt_columns()` 표 한 곳에 있습니다.

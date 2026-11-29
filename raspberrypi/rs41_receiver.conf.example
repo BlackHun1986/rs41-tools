@@ -62,6 +62,7 @@ device=0
 # flight_end=detect      # detect | peak
 # flight_gap_s=60        # GPS 프레임 사이가 이보다 벌어지면 연속 횟수를 다시 셈
 # flight_lost_s=600      # 비행 중 GPS 가 이보다 오래 끊기면 비행을 닫음 ("신호 끊김")
+# flight_max_climb_ms=40   # 이보다 빠른 상승은 GPS 오류로 보고 세지 않음 (풍선 상승은 보통 5–8 m/s)
 # flight_min_ascent_m=100  # 발사 지점보다 이만큼 오르지 않은 "비행" 은 버림 (실내 GPS 흔들림 방지, 0 이면 끔)
 # edt_enabled=1
 # EDT 열 순서/선택 (키: elapsed,time,p,t,rh,dewp,wspd,wdir,ecomp,ncomp,height,geopot,lat,lon,ascrate,sats,frame,batt,gas)
