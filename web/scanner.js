@@ -7,7 +7,7 @@
   const $ = (s) => document.querySelector(s);
   const params = new URLSearchParams(window.location.search);
   const staticMode = params.get("static") === "1";
-  const S = { result: null, since: 0, rx: null, history: [], busy: false, live: false, liveStart: 0, nextAt: 0, enabled: true, msg: "", msgCls: "" };
+  const S = { result: null, since: 0, rx: null, history: [], busy: false, live: false, liveStart: 0, nextAt: 0, enabled: true, msg: "", msgCls: "", yMax: 30, tightSince: 0 };
   const MAX_HIST = 60, LIVE_MAX_MS = 10 * 60 * 1000, LIVE_GAP_MS = 3000;
 
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -39,11 +39,26 @@
     const pad = { l: 48, r: 12, t: 14, b: 30 };
     const iw = w - pad.l - pad.r, ih = h - pad.t - pad.b;
     const r = S.result;
-    let ymax = 30;
+    let ymax = S.yMax || 30;
     let above = null;
     if (r && r.db && r.db.length) {
       above = specAbove(r);
-      ymax = Math.max(30, Math.ceil((Math.max.apply(null, above) + 6) / 10) * 10);
+      const dataMax = Math.max.apply(null, above);
+      const need = Math.max(30, Math.ceil((dataMax * 1.15) / 10) * 10);
+      const now = Date.now();
+      if (need > ymax) {
+        ymax = need;
+        S.tightSince = 0;
+      } else if (dataMax < 0.3 * ymax && ymax > 30) {
+        if (!S.tightSince) S.tightSince = now;
+        else if (now - S.tightSince >= 60000) {
+          ymax = need;
+          S.tightSince = 0;
+        }
+      } else {
+        S.tightSince = 0;
+      }
+      S.yMax = ymax;
     }
     const ymin = -5;
     const sx = (f) => pad.l + ((f - F_LO) / (F_HI - F_LO)) * iw;

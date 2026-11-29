@@ -1,7 +1,7 @@
 
 (function () {
   const $ = (s, r) => (r || document).querySelector(s);
-  const state = { flights: [], current: null, data: null, tab: "basic" };
+  const state = { flights: [], current: null, data: null, tab: "basic", axis: {}, _axisFlight: "" };
 
   function fmt(v, n, u) {
     if (v === null || v === undefined || Number.isNaN(v)) return "—";
@@ -10,6 +10,69 @@
   }
 
   function setText(id, t) { const e = document.getElementById(id); if (e) e.textContent = t; }
+
+
+  const Y_HEADROOM = 0.15;
+  const Y_TIGHT = 0.30;
+  const Y_TIGHT_MS = 60000;
+
+  function resetYScales() { state.axis = {}; }
+
+  function niceStep(span, ticks) {
+    ticks = ticks || 5;
+    if (!(span > 0) || !isFinite(span)) return 1;
+    const raw = span / ticks;
+    const exp = Math.floor(Math.log10(raw));
+    const pow = Math.pow(10, exp);
+    const frac = raw / pow;
+    const nice = frac <= 1 ? 1 : frac <= 2 ? 2 : frac <= 5 ? 5 : 10;
+    return nice * pow;
+  }
+
+  function niceYRange(dmin, dmax, yMin0) {
+    if (dmin === dmax) { dmin -= 1; dmax += 1; }
+    const pad = (dmax - dmin) * Y_HEADROOM;
+    let lo = dmin - pad, hi = dmax + pad;
+    if (yMin0 && dmin >= 0) lo = 0;
+    const step = niceStep(hi - lo, 5);
+    if (yMin0 && dmin >= 0) {
+      lo = 0;
+      hi = Math.ceil(hi / step) * step;
+    } else {
+      lo = Math.floor(lo / step) * step;
+      hi = Math.ceil(hi / step) * step;
+    }
+    if (lo >= hi) hi = lo + step;
+    return { ymin: lo, ymax: hi };
+  }
+
+  // Y축은 바로바로 줄이지 않는다. 데이터가 범위를 넘을 때만 넓히고,
+  // 데이터가 범위의 ~30% 미만을 60초 넘게 쓰거나, 탭/비행이 바뀔 때만 줄인다.
+  function stickyY(key, dmin, dmax, yMin0) {
+    if (!state.axis) state.axis = {};
+    const now = Date.now();
+    const dataSpan = Math.max(dmax - dmin, 0);
+    let cur = state.axis[key];
+    if (!cur) {
+      cur = Object.assign(niceYRange(dmin, dmax, yMin0), { tightSince: null });
+    } else if (dmin < cur.ymin || dmax > cur.ymax) {
+      const fresh = niceYRange(dmin, dmax, yMin0);
+      cur = { ymin: Math.min(cur.ymin, fresh.ymin), ymax: Math.max(cur.ymax, fresh.ymax), tightSince: null };
+    } else {
+      const scaleSpan = cur.ymax - cur.ymin;
+      const used = scaleSpan > 0 ? dataSpan / scaleSpan : 1;
+      if (used < Y_TIGHT) {
+        if (cur.tightSince == null) cur.tightSince = now;
+        else if (now - cur.tightSince >= Y_TIGHT_MS) {
+          cur = Object.assign(niceYRange(dmin, dmax, yMin0), { tightSince: null });
+        }
+      } else {
+        cur.tightSince = null;
+      }
+    }
+    state.axis[key] = cur;
+    return cur;
+  }
 
   function drawChart(canvas, series, opts) {
     const ctx = canvas.getContext("2d");
@@ -38,12 +101,14 @@
       return;
     }
     let xmin = Math.min(...pts.map(p => p.x)), xmax = Math.max(...pts.map(p => p.x));
-    let ymin = Math.min(...pts.map(p => p.y)), ymax = Math.max(...pts.map(p => p.y));
+    const dmin = Math.min(...pts.map(p => p.y)), dmax = Math.max(...pts.map(p => p.y));
     if (xmin === xmax) { xmin -= 1; xmax += 1; }
-    if (ymin === ymax) { ymin -= 1; ymax += 1; }
-    const xpad = (xmax - xmin) * 0.05, ypad = (ymax - ymin) * 0.05;
-    xmin -= xpad; xmax += xpad; ymin -= ypad; ymax += ypad;
-    if (opts && opts.yMin0 && ymin < 0 && Math.min(...pts.map(p => p.y)) >= 0) ymin = 0;
+    const xpad = (xmax - xmin) * 0.05;
+    xmin -= xpad; xmax += xpad;
+    const y0 = !!(opts && opts.yMin0);
+    const key = (opts && opts.scaleKey) || canvas.id || "chart";
+    const sticky = stickyY(key, dmin, dmax, y0);
+    let ymin = sticky.ymin, ymax = sticky.ymax;
     const sx = x => pad.l + (x - xmin) / (xmax - xmin) * iw;
     const sy = y => pad.t + ih - (y - ymin) / (ymax - ymin) * ih;
     ctx.strokeStyle = "#eeeeee";
@@ -200,6 +265,7 @@
 
   function setTab(tab, persist) {
     tab = validTab(tab);
+    if (tab !== state.tab) resetYScales();
     state.tab = tab;
     document.querySelectorAll(".tabbar [role=tab]").forEach(btn => {
       const on = btn.getAttribute("data-tab") === tab;
@@ -270,7 +336,7 @@
       html += '<div class="' + cls + '"><div class="k">' + f.name + (f.unit ? " (" + f.unit + ")" : "") +
         '</div><div class="v">' + fmt(last[f.key], f.prec, f.unit) + "</div>";
       if (f.key === "gas_ppb" && Number.isFinite(last.gas_ppb) && last.gas_ppb < 0) {
-        html += '<div class="hint">센서 전압이 0.825 V보다 낮습니다 (음수 그대로 표시)</div>';
+        html += '<div class="hint">계산값이 0보다 작습니다</div>';
       }
       html += "</div>";
     });
@@ -407,6 +473,11 @@
 
   function render(data) {
     state.data = data;
+    const sig = (state.current || "") + "|" + ((data.status && data.status.serial) || "");
+    if (state._axisFlight !== sig) {
+      state._axisFlight = sig;
+      resetYScales();
+    }
     const st = data.status || {};
     setText("v-serial", st.serial || "—");
     setText("v-freq", st.freq_mhz != null ? Number(st.freq_mhz).toFixed(3) + " MHz" : "—");

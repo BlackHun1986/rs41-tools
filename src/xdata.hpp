@@ -266,7 +266,7 @@ inline std::string format_xdata_live(const std::vector<XdataBlock>& blocks) {
 //   battery_V      = uint12 / 100
 //   internal_temp_C= int16 signed / 100
 //   voltage_V      = int24 signed * 2.5 / 2^23   (가스 센서 전압, raw_adc)
-//   gas_ppb        = (voltage_V - 0.825) * 30000  (가스 농도, 음수 그대로)
+//   gas_ppb        = (-voltage_V - 0.825) * 30000  (가스 농도, 음수 그대로)
 //   sensor_temp_C  = int16 signed / 100  (센서 보드 온도. 습도가 아님)
 //   reserved       = 원시 헥스 2자리
 

@@ -58,18 +58,19 @@ struct EgModule {
     double battery_v = NAN;
     double internal_temp_c = NAN;
     double voltage_v = NAN;  // 가스 센서 전압 (raw_adc)
-    double gas_ppb = NAN;    // (voltage_v - 0.825) * 30000
+    double gas_ppb = NAN;    // (-voltage_v - 0.825) * 30000
     double sensor_temp_c = NAN;
     std::string reserved;
     std::string hex;
 };
 
-// 가스 농도(ppb). V 는 raw_adc 에서 온 가스 센서 전압(voltage_v). 음수도 그대로 둔다.
+// 가스 농도(ppb). V 는 raw_adc 에서 온 가스 센서 전압(voltage_v).
+// PPB = (-V - 0.825) * 30000. 음수도 자르지 않는다.
 inline constexpr double kEgGasVOffset = 0.825;
 inline constexpr double kEgGasPpbScale = 30000.0;
 inline double eg_gas_ppb(double voltage_v) {
     if (!std::isfinite(voltage_v)) return NAN;
-    return (voltage_v - kEgGasVOffset) * kEgGasPpbScale;
+    return (-voltage_v - kEgGasVOffset) * kEgGasPpbScale;
 }
 inline void fill_eg_gas_ppb(EgModule& m) {
     if (std::isfinite(m.voltage_v)) m.gas_ppb = eg_gas_ppb(m.voltage_v);

@@ -370,13 +370,14 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 가스 농도: PPB = (V - 0.825) * 30000. 음수는 자르지 않는다.
+    // 가스 농도: PPB = (-V - 0.825) * 30000. 음수는 자르지 않는다.
     {
         const struct { double v; double ppb; } cases[] = {
-            {0.825, 0.0},
-            {0.900, 2250.0},
-            {0.825 + 1.0 / 30000.0, 1.0},
-            {0.800, -750.0},
+            {-0.825, 0.0},
+            {-0.900, 2250.0},
+            {0.870, -50850.0},
+            {-0.825 - 1.0 / 30000.0, 1.0},
+            {-0.800, -750.0},
         };
         bool ok = true;
         for (const auto& c : cases) {
@@ -390,11 +391,11 @@ int main(int argc, char** argv) {
             std::cerr << "FAIL gas_ppb(NAN) should be NAN\n";
             ok = false;
         }
-        // parse 경로: V=0.900 (adc of 0.9 V) → 2250 ppb
-        const int adc900 = static_cast<int>(std::lround(0.900 * 8388608.0 / 2.5));
+        // parse 경로: V=-0.900 → 2250 ppb
+        const int adc900 = static_cast<int>(std::lround(-0.900 * 8388608.0 / 2.5));
         const std::string hx = hex_of(1, 0, 12, 0, adc900, 0, 0);
         const auto e = rs41::parse_eg_xdata(hx);
-        if (!e.ok || !close(e.voltage_v, 0.900, 1e-6) || !close(e.gas_ppb, 2250.0, 0.05)) {
+        if (!e.ok || !close(e.voltage_v, -0.900, 1e-6) || !close(e.gas_ppb, 2250.0, 0.05)) {
             std::cerr << "FAIL parse gas_ppb V=" << e.voltage_v << " ppb=" << e.gas_ppb << "\n";
             ok = false;
         }
@@ -406,7 +407,7 @@ int main(int argc, char** argv) {
             std::cerr << "FAIL module/legacy gas_ppb " << tel.eg[0].gas_ppb << "\n";
             ok = false;
         }
-        if (ok) std::cout << "  [OK] 가스 농도 PPB = (V-0.825)*30000\n";
+        if (ok) std::cout << "  [OK] 가스 농도 PPB = (-V-0.825)*30000\n";
         else ++fail;
     }
 
