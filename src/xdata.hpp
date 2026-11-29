@@ -427,36 +427,28 @@ inline EgModule eg_module_from(const EgXdata& e, int index) {
 //   - 값이 모두 다르고 1..3 이면 그 번호를 슬롯으로 쓴다.
 //   - 값이 모두 다르고 0..2 이면 0을 1번으로 보고 +1 한다 (0부터 세는 펌웨어 가정).
 //   - 겹치거나 범위를 벗어나면 등장 순서대로 1, 2, 3 에 넣는다.
+// EG 모듈 슬롯(EG 1/2/3)은 데이지체인 번호로만 정한다. XDATA 목록 안의 위치로는 절대 정하지 않는다.
+// 한 프레임에 같은 번호의 패킷이 두 번 올 수 있다 (실측: 4C01 cnt=0 과 cnt=1 이 한 프레임에).
+// 이것은 같은 모듈이 연달아 보낸 것이므로 더 나중(목록의 뒤쪽) 패킷 하나만 쓴다.
+// 번호는 1..3 이 기본이고, 프레임에 00 이 보이면 0..2 체계로 본다. 범위 밖 번호와
+// 길이가 12 바이트(24 hex)가 아닌 블록은 버린다 (붙어 버린/깨진 블록).
 inline std::array<EgModule, kEgModuleCount> assign_eg_modules(const std::vector<XdataBlock>& blocks) {
     std::vector<EgXdata> raw;
     raw.reserve(blocks.size());
     for (const auto& b : blocks) {
         if (!b.has_id || b.id != 0x4C) continue;
         const EgXdata e = parse_eg_xdata(b.hex);
-        if (e.ok) raw.push_back(e);
+        if (!e.ok || e.hex.size() != 24) continue;
+        raw.push_back(e);
     }
     std::array<EgModule, kEgModuleCount> out{};
     if (raw.empty()) return out;
-
-    auto unique_in = [&](int lo, int hi) -> bool {
-        bool seen[kEgModuleCount] = {};
-        for (const auto& e : raw) {
-            if (e.daisy_index < lo || e.daisy_index > hi) return false;
-            const int slot = e.daisy_index - lo;
-            if (seen[slot]) return false;
-            seen[slot] = true;
-        }
-        return true;
-    };
-
-    if (unique_in(1, kEgModuleCount)) {
-        for (const auto& e : raw) out[static_cast<size_t>(e.daisy_index - 1)] = eg_module_from(e, e.daisy_index);
-    } else if (unique_in(0, kEgModuleCount - 1)) {
-        for (const auto& e : raw) out[static_cast<size_t>(e.daisy_index)] = eg_module_from(e, e.daisy_index + 1);
-    } else {
-        for (size_t i = 0; i < raw.size() && i < static_cast<size_t>(kEgModuleCount); ++i) {
-            out[i] = eg_module_from(raw[i], static_cast<int>(i + 1));
-        }
+    bool zero_based = false;
+    for (const auto& e : raw) zero_based = zero_based || e.daisy_index == 0;
+    for (const auto& e : raw) {
+        const int slot = zero_based ? e.daisy_index : e.daisy_index - 1;
+        if (slot < 0 || slot >= kEgModuleCount) continue;
+        out[static_cast<size_t>(slot)] = eg_module_from(e, slot + 1);  // 같은 번호면 나중 패킷이 덮어쓴다
     }
     return out;
 }

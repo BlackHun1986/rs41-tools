@@ -227,7 +227,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 같은 4C01 이 세 번이면 등장 순서로 1/2/3
+    // 같은 4C01 이 세 번이면 같은 모듈이 연달아 보낸 것: 슬롯 1 에 마지막 것만, 2/3 은 비움
     {
         // 값을 조금만 바꿔 구분 (배터리만 다름, daisy 는 모두 01)
         const std::string a = hex_of(1, 1, 100, 1000, 0, 1000, 0);  // 1.00 V batt, 10C
@@ -236,15 +236,56 @@ int main(int argc, char** argv) {
         rs41::Telemetry t;
         t.aux_data = a + "#" + b + "#" + c;
         rs41::fill_xdata_fields(t);
-        if (!(t.eg[0].has && t.eg[1].has && t.eg[2].has && t.eg[0].daisy_index == 1 &&
-              t.eg[1].daisy_index == 1 && close(t.eg[0].battery_v, 1.00, 1e-9) &&
-              close(t.eg[1].battery_v, 2.00, 1e-9) && close(t.eg[2].battery_v, 3.00, 1e-9))) {
-            std::cerr << "FAIL collision fallback order. "
-                      << "b0=" << t.eg[0].battery_v << " b1=" << t.eg[1].battery_v
-                      << " b2=" << t.eg[2].battery_v << "\n";
+        if (!(t.eg[0].has && !t.eg[1].has && !t.eg[2].has && t.eg[0].daisy_index == 1 &&
+              t.eg[0].count == 3 && close(t.eg[0].battery_v, 3.00, 1e-9))) {
+            std::cerr << "FAIL duplicate daisy index must stay in its own slot. "
+                      << "has=" << t.eg[0].has << t.eg[1].has << t.eg[2].has
+                      << " b0=" << t.eg[0].battery_v << "\n";
             ++fail;
         } else {
-            std::cout << "  [OK] 동일 4C01 세 블록 → 등장 순서 1/2/3\n";
+            std::cout << "  [OK] 동일 4C01 세 블록 → 슬롯 1 (마지막 패킷), 2/3 비어 있음\n";
+        }
+    }
+
+    // 실측 회귀 (2026-11-29T09:02:27Z frame 24333): 4C01 cnt0, 4C02 cnt5, 4C01 cnt1
+    // 예전에는 위치로 넣어 두 번째 4C01 이 EG 3 에 들어갔다.
+    {
+        rs41::Telemetry t;
+        t.aux_data = "4C010122092ED5B756098700#4C0251230916D5BAC3095900#4C011122092ED5B89C098700";
+        rs41::fill_xdata_fields(t);
+        if (!(t.eg[0].has && t.eg[1].has && !t.eg[2].has && t.eg[0].daisy_index == 1 &&
+              t.eg[0].count == 1 && t.eg[1].daisy_index == 2 && t.eg[1].count == 5)) {
+            std::cerr << "FAIL frame 24333 regression: has=" << t.eg[0].has << t.eg[1].has << t.eg[2].has
+                      << " c0=" << t.eg[0].count << " c1=" << t.eg[1].count << "\n";
+            ++fail;
+        } else {
+            std::cout << "  [OK] 실측 4C01#4C02#4C01 → EG1=01(cnt1), EG2=02, EG3 없음\n";
+        }
+    }
+
+    // 실측 (frame 8810): 4C01 두 번, 4C02 없음 → EG 2 에 모듈 1 값이 들어가면 안 된다
+    {
+        rs41::Telemetry t;
+        t.aux_data = "4C01814B08B4D5C27608DF00#4C01914B08B4D5C3E108DF00";
+        rs41::fill_xdata_fields(t);
+        if (!(t.eg[0].has && !t.eg[1].has && !t.eg[2].has && t.eg[0].count == 9)) {
+            std::cerr << "FAIL frame 8810 regression\n";
+            ++fail;
+        } else {
+            std::cout << "  [OK] 실측 4C01#4C01 → EG1 만 (cnt9), EG2 비어 있음\n";
+        }
+    }
+
+    // 범위 밖 번호(4C05)는 어느 슬롯에도 넣지 않는다
+    {
+        rs41::Telemetry t;
+        t.aux_data = hex_of(5, 1, 290, 2300, 0, 2400, 0) + "#" + hex_of(1, 1, 290, 2300, 0, 2400, 0);
+        rs41::fill_xdata_fields(t);
+        if (!(t.eg[0].has && !t.eg[1].has && !t.eg[2].has)) {
+            std::cerr << "FAIL out-of-range daisy index\n";
+            ++fail;
+        } else {
+            std::cout << "  [OK] 4C05 (범위 밖) 무시\n";
         }
     }
 

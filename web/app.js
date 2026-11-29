@@ -364,10 +364,17 @@
     return (m && m.has) ? m : null;
   }
 
+  // 모듈 탭/카드는 그 번호가 최소 몇 프레임 이상 들어왔을 때만 보인다 (잡음 한두 프레임으로 생기지 않게).
+  const EG_MIN_FRAMES = 5;
   function moduleHasData(data, idx) {
-    if (latestEg(data, idx)) return true;
     const pts = (data && data.points) || [];
-    return pts.some(p => p.eg_modules && p.eg_modules[idx - 1] && p.eg_modules[idx - 1].has);
+    const need = Math.min(EG_MIN_FRAMES, Math.max(1, pts.length));
+    let n = 0;
+    for (let i = pts.length - 1; i >= 0; i--) {
+      const m = pts[i].eg_modules && pts[i].eg_modules[idx - 1];
+      if (m && m.has && ++n >= need) return true;
+    }
+    return false;
   }
 
   function renderEgModule(idx, data) {
