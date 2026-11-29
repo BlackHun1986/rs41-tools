@@ -3,8 +3,46 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <script>
+  // PC/모바일 화면 결정 (그리기 전에 적용해 깜빡임이 없게).
+  // 우선순위: ?view=pc|mobile  >  "PC 화면/모바일 화면" 버튼으로 고른 값(localStorage)  >  자동 감지.
+  (function () {
+    var K = "rs41.viewer.view";
+    function detect() {
+      var ua = navigator.userAgent || "";
+      var uaMobile = /Android.+Mobile|iPhone|iPod|Windows Phone|IEMobile|Opera Mini/i.test(ua) ||
+        !!(navigator.userAgentData && navigator.userAgentData.mobile);
+      var coarse = !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+      var sw = Math.min(screen.width || 9999, screen.height || 9999);
+      var narrow = Math.min(window.innerWidth || 9999, screen.width || 9999) < 700;
+      return uaMobile || (coarse && sw < 820) || narrow;
+    }
+    var detected = detect() ? "mobile" : "pc", manual = null, q = null;
+    try { q = new URLSearchParams(location.search).get("view"); } catch (e) {}
+    if (q === "pc" || q === "mobile") { manual = q; try { localStorage.setItem(K, q); } catch (e) {} }
+    if (!manual) { try { manual = localStorage.getItem(K); } catch (e) {} }
+    if (manual !== "pc" && manual !== "mobile") manual = null;
+    var cur = manual || detected;
+    function apply(v) {
+      var h = document.documentElement;
+      h.classList.toggle("view-mobile", v === "mobile");
+      h.classList.toggle("view-pc", v !== "mobile");
+      h.classList.remove("m-more");
+      // 휴대폰에서 PC 화면을 고르면 데스크톱 폭으로 보여 준다.
+      var m = document.querySelector('meta[name="viewport"]');
+      if (m) m.setAttribute("content", (v === "pc" && detected === "mobile") ? "width=1200" : "width=device-width, initial-scale=1");
+    }
+    apply(cur);
+    window.RS41View = {
+      detected: detected,
+      get: function () { return cur; },
+      isMobile: function () { return cur === "mobile"; },
+      set: function (v) { cur = v === "mobile" ? "mobile" : "pc"; try { localStorage.setItem(K, cur); } catch (e) {} apply(cur); }
+    };
+  })();
+  </script>
   <title>RS41 라디오존데 뷰어</title>
-  <link rel="stylesheet" href="/style.css?v=20261129b">
+  <link rel="stylesheet" href="/style.css?v=20261129c">
 </head>
 <body>
   <header>
@@ -12,7 +50,10 @@
       <h1>RS41 라디오존데 뷰어</h1>
       <div class="sub">라즈베리파이 로컬 네트워크 · 인터넷/CDN 없이 동작</div>
     </div>
-    <span class="badge" id="live-badge"><span class="dot"></span><span id="live-label">CSV</span></span>
+    <div class="head-right">
+      <span class="badge" id="live-badge"><span class="dot"></span><span id="live-label">CSV</span></span>
+      <button type="button" class="view-toggle" id="view-toggle">모바일 화면</button>
+    </div>
   </header>
   <nav class="tabbar" role="tablist" aria-label="보기 선택">
     <button type="button" role="tab" id="tab-basic" data-tab="basic" aria-selected="true" aria-controls="panel-basic">기본</button>
@@ -34,6 +75,19 @@
           <div class="gps-title" id="gps-title"></div>
           <div class="gps-sub" id="gps-sub"></div>
         </div>
+        <!-- 모바일 화면 전용 요약 (PC 화면에서는 숨김) -->
+        <section class="m-summary" id="m-summary" aria-label="현재 값">
+          <div class="m-grid">
+            <div class="m-card m-wide"><div class="k">일련번호</div><div class="v" id="m-serial">—</div></div>
+            <div class="m-card"><div class="k">프레임</div><div class="v" id="m-frame">—</div></div>
+            <div class="m-card"><div class="k">마지막 수신</div><div class="v m-small" id="m-time">—</div><div class="sub" id="m-ago"></div></div>
+            <div class="m-card m-big"><div class="k">온도</div><div class="v" id="m-temp">—</div></div>
+            <div class="m-card m-big"><div class="k">습도</div><div class="v" id="m-rh">—</div></div>
+            <div class="m-card m-wide" id="m-gps-card"><div class="k">고도 · GPS</div><div class="v" id="m-alt">—</div><div class="sub" id="m-gps">—</div></div>
+          </div>
+          <div class="m-eg" id="m-eg"></div>
+        </section>
+        <button type="button" class="m-more-btn" id="m-more-btn" aria-expanded="false">상세 정보 · 그래프 더 보기</button>
         <div class="status-grid">
           <div class="stat"><div class="k">일련번호</div><div class="v" id="v-serial">—</div></div>
           <div class="stat"><div class="k">주파수</div><div class="v" id="v-freq">—</div></div>
@@ -77,7 +131,7 @@
             <canvas id="c-map"></canvas>
           </section>
         </div>
-        <section class="card">
+        <section class="card" id="frames-card">
           <h2>최근 프레임</h2>
           <div class="table-wrap">
             <table>
@@ -122,7 +176,7 @@
     </div>
   </div>
   <div class="foot">이 뷰어는 인증이 없습니다. 신뢰할 수 있는 유선/로컬 네트워크에서만 사용하세요. 파란색=상승, 주황색=하강.</div>
-  <script src="/app.js?v=20261129b"></script>
-  <script src="/scanner.js?v=20261129b"></script>
+  <script src="/app.js?v=20261129c"></script>
+  <script src="/scanner.js?v=20261129c"></script>
 </body>
 </html>

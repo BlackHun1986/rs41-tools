@@ -99,7 +99,11 @@
     return out;
   }
 
+  function isMobileView() { return !!(window.RS41View && window.RS41View.isMobile()); }
+
   function drawChart(canvas, series, opts) {
+    // 모바일 화면에서 접어 둔(display:none) 그래프는 그리지 않는다. 보일 때 다시 그린다.
+    if (!canvas || (isMobileView() && canvas.offsetParent === null)) return;
     const ctx = canvas.getContext("2d");
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.clientWidth, h = canvas.clientHeight;
@@ -174,7 +178,8 @@
     ctx.strokeStyle = "#444";
     ctx.strokeRect(pad.l, pad.t, iw, ih);
     const colors = opts && opts.colors ? opts.colors : ["#1f4e8c", "#d35400"];
-    const maxDraw = Math.max(400, Math.floor(iw * 4));
+    // 작은 화면(모바일 화면)에서는 더 성기게 그린다. 데이터는 그대로 둔다.
+    const maxDraw = isMobileView() ? Math.max(200, Math.floor(iw * 2)) : Math.max(400, Math.floor(iw * 4));
     if (overlay) {
       groupsIn.forEach((g) => {
         if (!g.pts.length) return;
@@ -216,6 +221,7 @@
   }
 
   function drawMap(canvas, pts, emptyText) {
+    if (!canvas || (isMobileView() && canvas.offsetParent === null)) return;
     const ctx = canvas.getContext("2d");
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.clientWidth, h = canvas.clientHeight;
@@ -393,7 +399,7 @@
         '</h3><canvas id="c-eg' + idx + '-' + i + '"></canvas></div>';
     });
     html += "</div></section>";
-    html += '<section class="card"><h2>최근 값</h2><div class="table-wrap"><table class="eg-table"><thead><tr>';
+    html += '<section class="card eg-recent"><h2>최근 값</h2><div class="table-wrap"><table class="eg-table"><thead><tr>';
     html += "<th>시각</th><th>프레임</th><th>카운트</th>";
     EG_FIELDS.forEach(f => { html += "<th>" + f.name + (f.unit ? " (" + f.unit + ")" : "") + "</th>"; });
     html += "</tr></thead><tbody>";
@@ -576,6 +582,7 @@
       osm.style.visibility = "hidden";
     }
 
+    renderMobileSummary(data, gpsOk, hasData, sats);
     renderBasicCharts(data);
     renderEgPanels(data);
 
@@ -594,6 +601,82 @@
       dl.href = "/api/download?file=" + encodeURIComponent(data.file);
       dl.style.display = "inline-block";
     }
+  }
+
+  // 모바일 화면 요약 카드 (PC 화면에서는 CSS 로 숨겨져 있다)
+  function renderMobileSummary(data, gpsOk, hasData, sats) {
+    if (!document.getElementById("m-summary")) return;
+    const st = data.status || {};
+    setText("m-serial", st.serial || "—");
+    setText("m-frame", st.frame != null ? String(st.frame) : "—");
+    let tLabel = "—", ago = "";
+    const t = unixOf(st.last_frame);
+    if (Number.isFinite(t)) {
+      const d = new Date(t * 1000);
+      const p2 = n => String(n).padStart(2, "0");
+      tLabel = p2(d.getHours()) + ":" + p2(d.getMinutes()) + ":" + p2(d.getSeconds());
+      const s = Math.round(Date.now() / 1000 - t);
+      ago = s < 0 ? "" : s < 90 ? s + "초 전" : s < 5400 ? Math.round(s / 60) + "분 전" : Math.round(s / 3600) + "시간 전";
+    }
+    setText("m-time", tLabel);
+    setText("m-ago", ago);
+    setText("m-temp", fmt(st.temp, 1, "°C"));
+    setText("m-rh", fmt(st.humidity, 1, "%"));
+    const card = document.getElementById("m-gps-card");
+    if (card) {
+      card.classList.toggle("gps-bad", hasData && !gpsOk);
+      card.classList.toggle("gps-ok", gpsOk);
+    }
+    setText("m-alt", !hasData ? "—" : (gpsOk ? fmt(st.alt, 0, "m") : "GPS 없음"));
+    setText("m-gps", !hasData ? "—" : (gpsOk ? "GPS 수신 중 · 위성 " + sats + "개" : "고도·위치 없음 · 위성 " + sats + "개"));
+    const box = document.getElementById("m-eg");
+    if (!box) return;
+    const mods = [1, 2, 3].filter(i => moduleHasData(data, i));
+    box.innerHTML = mods.map(i => {
+      const m = latestEg(data, i) || {};
+      return '<button type="button" class="m-eg-card" data-eg="' + i + '">' +
+        '<div class="t"><span>EG 모듈 ' + i + '</span><span class="go">그래프 보기 ›</span></div>' +
+        '<div class="ppb">' + fmt(m.gas_ppb, 1) + '<small>ppb</small></div>' +
+        '<div class="row"><span><b>배터리</b>' + fmt(m.battery_v, 2, "V") + '</span>' +
+        '<span><b>센서 온도</b>' + fmt(m.sensor_temp_c, 1, "°C") + '</span>' +
+        '<span><b>내부 온도</b>' + fmt(m.internal_temp_c, 1, "°C") + '</span></div></button>';
+    }).join("");
+    box.querySelectorAll("[data-eg]").forEach(b => {
+      b.onclick = () => { setTab("eg" + b.getAttribute("data-eg")); window.scrollTo(0, 0); };
+    });
+  }
+
+  function bindViewToggle() {
+    const btn = document.getElementById("view-toggle");
+    const more = document.getElementById("m-more-btn");
+    const label = () => {
+      const mob = isMobileView();
+      if (btn) {
+        btn.textContent = mob ? "PC 화면" : "모바일 화면";
+        btn.title = mob ? "PC 화면으로 보기" : "모바일 화면으로 보기";
+      }
+      if (more) {
+        const open = document.documentElement.classList.contains("m-more");
+        more.textContent = open ? "상세 정보 접기" : "상세 정보 · 그래프 더 보기";
+        more.setAttribute("aria-expanded", open ? "true" : "false");
+      }
+    };
+    const redraw = () => requestAnimationFrame(() => {
+      resetYScales();
+      if (state.data) render(state.data);
+      window.dispatchEvent(new Event("resize"));
+    });
+    if (btn) btn.addEventListener("click", () => {
+      window.RS41View.set(isMobileView() ? "pc" : "mobile");
+      label();
+      redraw();
+    });
+    if (more) more.addEventListener("click", () => {
+      document.documentElement.classList.toggle("m-more");
+      label();
+      redraw();
+    });
+    label();
   }
 
   function escapeHtml(s) {
@@ -708,6 +791,7 @@
 
   async function boot() {
     bindTabs();
+    if (window.RS41View) bindViewToggle();
     setTab(readStoredTab(), false);
     const params = new URLSearchParams(window.location.search);
     const staticMode = params.get("static") === "1";
