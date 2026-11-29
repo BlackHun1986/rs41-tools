@@ -7,6 +7,9 @@
 //   N = rs41_receiver.conf 의 flight_detect_frames (기본 10).
 //   연속 GPS 프레임 사이가 gap_s(기본 60초)보다 벌어지면 센 횟수를 처음부터 다시 센다.
 //   데이터가 끝날 때까지 하강 N 회가 없으면 "진행 중" 비행으로 내보낸다 (파일은 계속 갱신).
+//   비행 중 GPS 가 lost_s(기본 600초) 넘게 끊기면 끊기기 직전 프레임에서 "신호 끊김" 으로 닫는다.
+//   위성 수가 0 인 프레임은 GPS 없음으로 본다 (실내에서 RS41 이 얼어붙은 옛 위치를 계속 보내는 경우).
+//   발사 지점보다 min_ascent_m(기본 100 m) 이상 올라가지 않은 "비행" 은 버린다 (실내 GPS 고도 흔들림).
 //
 // EDT 열은 아래 kEdtColumns 표에 한 줄씩 있다. 순서/선택은 edt_columns=키,키,... 로 바꾼다.
 #pragma once
@@ -26,6 +29,8 @@ struct Config {
     int n_frames = 10;          // flight_detect_frames
     bool end_at_peak = false;   // flight_end=detect|peak
     double gap_s = 60.0;        // 이보다 긴 GPS 빈틈은 연속으로 보지 않음
+    double lost_s = 600.0;      // 비행 중 이보다 긴 GPS 빈틈이면 비행을 닫음 (flight_lost_s)
+    double min_ascent_m = 100;  // 발사 지점 대비 이만큼 오르지 않으면 비행으로 치지 않음 (flight_min_ascent_m)
     std::vector<std::string> columns;  // 비면 기본 열
     std::string missing = "-";  // 값이 없을 때
     std::string sep = "\t";     // 열 구분자 (edt_separator=tab|space|comma|semicolon)
@@ -37,10 +42,11 @@ struct Flight {
     size_t end = 0;          // rows 인덱스 (포함)
     size_t peak = 0;         // 최고 고도 프레임
     bool complete = false;   // 하강 감지로 끝났는지
+    bool lost = false;       // GPS 가 오래 끊겨 닫았는지
 };
 
 inline bool gps_ok(const rs41::Telemetry& r) {
-    return r.gps_valid && std::isfinite(r.alt) && std::isfinite(r.lat) && std::isfinite(r.lon);
+    return r.gps_valid && r.sats != 0 && std::isfinite(r.alt) && std::isfinite(r.lat) && std::isfinite(r.lon);
 }
 
 inline double t_of(const rs41::Telemetry& r) {
@@ -64,10 +70,24 @@ inline std::vector<Flight> detect_flights(const std::vector<rs41::Telemetry>& ro
         size_t run_start = 0, fall_start = 0;
         Flight cur;
         cur.serial = kv.first;
+        auto finish = [&](Flight f) {
+            if (rows[f.peak].alt - rows[f.start].alt >= cfg.min_ascent_m) out.push_back(f);
+        };
         for (size_t k = 1; k < v.size(); ++k) {
             const auto& a = rows[v[k - 1]];
             const auto& b = rows[v[k]];
             const double dt = t_of(b) - t_of(a);
+            if (in_flight && dt > cfg.lost_s) {  // 신호 끊김: 끊기기 직전에서 닫는다
+                cur.end = v[k - 1];
+                cur.complete = false;
+                cur.lost = true;
+                finish(cur);
+                in_flight = false;
+                cur = Flight{};
+                cur.serial = kv.first;
+                rises = falls = 0;
+                continue;
+            }
             if (!(dt > 0) || dt > cfg.gap_s) {  // 빈틈/역순: 다시 센다
                 rises = falls = 0;
                 continue;
@@ -91,8 +111,10 @@ inline std::vector<Flight> detect_flights(const std::vector<rs41::Telemetry>& ro
                     if (++falls >= N) {
                         cur.end = cfg.end_at_peak ? fall_start : v[k];
                         cur.complete = true;
-                        out.push_back(cur);
+                        finish(cur);
                         in_flight = false;
+                        cur = Flight{};
+                        cur.serial = kv.first;
                         rises = falls = 0;
                     }
                 } else {
@@ -103,7 +125,7 @@ inline std::vector<Flight> detect_flights(const std::vector<rs41::Telemetry>& ro
         if (in_flight) {
             cur.end = v.back();
             cur.complete = false;
-            out.push_back(cur);
+            finish(cur);
         }
     }
     return out;
@@ -256,7 +278,8 @@ inline std::string edt_text(const std::vector<rs41::Telemetry>& rows, const Flig
     o << "Launch position" << S << num(L.lat, 5, "") << S << num(L.lon, 5, "") << S << num(L.alt, 1, "") << " m\n";
     o << "Max height" << S << num(P.alt, 1, "") << " m at " << fmt_utc(t_of(P)) << "\n";
     o << "End time (UTC)" << S << fmt_utc(t_of(E)) << "\n";
-    o << "Status" << S << (f.complete ? "complete (descent detected)" : "in progress") << "\n";
+    o << "Status" << S
+      << (f.complete ? "complete (descent detected)" : f.lost ? "ended (GPS lost)" : "in progress") << "\n";
     o << "Detection" << S << "rise/fall " << cfg.n_frames << " consecutive GPS frames, end="
       << (cfg.end_at_peak ? "peak" : "detect") << "\n";
     o << "Records" << S << n << "\n";
@@ -295,6 +318,14 @@ inline bool apply_config_key(Config& c, const std::string& k, const std::string&
         return true;
     }
     if (k == "edt_missing" || k == "edt-missing") { c.missing = v; return true; }
+    if (k == "flight_lost_s" || k == "flight-lost-s") {
+        try { c.lost_s = std::stod(v); } catch (...) {}
+        return true;
+    }
+    if (k == "flight_min_ascent_m" || k == "flight-min-ascent-m") {
+        try { c.min_ascent_m = std::stod(v); } catch (...) {}
+        return true;
+    }
     if (k == "edt_separator" || k == "edt-separator") {
         const auto s = rs41::to_lower(v);
         c.sep = s == "space" ? " " : s == "comma" ? "," : s == "semicolon" ? ";" : "\t";

@@ -846,12 +846,12 @@
       return;
     }
     ul.innerHTML = list.map(e => {
-      const st = e.status === "complete" ? "완료" : "기록 중";
+      const st = e.status === "complete" ? "완료" : e.status === "lost" ? "신호 끊김" : "기록 중";
       const h = e.max_height_m != null ? " · 최고 " + Math.round(e.max_height_m) + " m" : "";
       return '<li><a class="edt-item" href="/api/download?file=' + encodeURIComponent(e.file) + '" download="' +
         escapeHtml(e.file) + '"><div class="name">' + escapeHtml(e.serial || e.file) +
         (e.type ? ' <span class="edt-type">' + escapeHtml(e.type) + '</span>' : "") +
-        ' <span class="edt-st ' + (e.status === "complete" ? "done" : "run") + '">' + st + '</span></div>' +
+         ' <span class="edt-st ' + (e.status === "in_progress" ? "run" : "done") + '">' + st + '</span></div>' +
         '<div class="meta">' + escapeHtml((e.launch || "") + " UTC 발사" + h + " · " + (e.records != null ? e.records : "?") + " 행") +
         '</div><div class="meta">' + escapeHtml(e.file) + ' ⬇</div></a></li>';
     }).join("");

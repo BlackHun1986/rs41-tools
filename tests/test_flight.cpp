@@ -52,6 +52,25 @@ int main() {
     r2[40].gps_valid = false;
     f = rs41flight::detect_flights(r2, c);
     EXPECT(f.size() == 1 && f[0].start == 29, "GPS 없는 프레임은 건너뜀");
+    // 위성 0 (얼어붙은 옛 위치) 은 GPS 없음
+    auto r3 = rows;
+    for (auto& r : r3) r.sats = 0;
+    EXPECT(rs41flight::detect_flights(r3, c).empty(), "sats=0 프레임은 세지 않음");
+    // 실내 흔들림: 12 m 만 오르고 내려오면 비행 아님 (min_ascent_m=100)
+    std::vector<double> small;
+    for (int i = 0; i < 12; ++i) small.push_back(100 + i);
+    for (int i = 0; i < 12; ++i) small.push_back(111 - i);
+    EXPECT(rs41flight::detect_flights(make(small), c).empty(), "12 m 상승은 비행 아님");
+    // 비행 중 GPS 가 15분 끊기면 끊기기 직전에서 닫음
+    auto r4 = make(a);
+    for (size_t i = 50; i < r4.size(); ++i) {
+        char b2[64];
+        const size_t t = i + 900;
+        std::snprintf(b2, sizeof b2, "2026-11-30T01:%02zu:%02zu.000Z", t / 60, t % 60);
+        r4[i].timestamp = b2;
+    }
+    f = rs41flight::detect_flights(r4, c);
+    EXPECT(!f.empty() && f[0].lost && f[0].end == 49, "GPS 끊김으로 닫힘");
     EXPECT(std::abs(rs41flight::dewpoint_c(20, 50) - 9.26) < 0.1, "이슬점");
     EXPECT(std::abs(rs41flight::geopotential_m(10000, 45) - 9984.3) < 5, "지오퍼텐셜");
     if (fail) { std::cerr << "실패: " << fail << "\n"; return 1; }

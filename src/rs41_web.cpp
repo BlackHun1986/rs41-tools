@@ -778,7 +778,8 @@ static std::string edt_list_json(const std::string& output_dir) {
                 else if (k == "Sonde type") e.type = v;
                 else if (k == "Launch time (UTC)") e.launch = v;
                 else if (k == "End time (UTC)") e.end = v;
-                else if (k == "Status") e.status = v.compare(0, 8, "complete") == 0 ? "complete" : "in_progress";
+                else if (k == "Status")
+                    e.status = v.compare(0, 8, "complete") == 0 ? "complete" : v.compare(0, 5, "ended") == 0 ? "lost" : "in_progress";
                 else if (k == "Records") e.records = v;
                 else if (k == "Max height") e.maxh = v.substr(0, v.find(' '));
             }
