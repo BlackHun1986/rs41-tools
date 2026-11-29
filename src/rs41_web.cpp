@@ -83,6 +83,7 @@ static std::string eg_module_json(const rs41::EgModule& m, int index) {
       << ",\"battery_v\":" << json_num(m.battery_v, 2)
       << ",\"internal_temp_c\":" << json_num(m.internal_temp_c, 2)
       << ",\"voltage_v\":" << json_num(m.voltage_v, 6)
+      << ",\"gas_ppb\":" << json_num(m.gas_ppb, 1)
       << ",\"sensor_temp_c\":" << json_num(m.sensor_temp_c, 2)
       << ",\"reserved\":\"" << json_escape(m.reserved) << "\""
       << ",\"hex\":\"" << json_escape(m.hex) << "\"}";

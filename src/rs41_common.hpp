@@ -41,13 +41,13 @@ inline constexpr const char* CSV_HEADER =
 inline constexpr const char* CSV_EXTRA_XDATA_IDS = "xdata_ids";
 // auto_rx 20열 + xdata_ids 뒤에 붙는 EG(0x4C) 변환 열
 inline constexpr const char* CSV_EXTRA_EG =
-    "eg_count,eg_battery_v,eg_internal_temp_c,eg_voltage_v,eg_sensor_temp_c";
+    "eg_count,eg_battery_v,eg_internal_temp_c,eg_voltage_v,eg_sensor_temp_c,eg_gas_ppb";
 // 체인으로 붙인 EG 모듈 1/2/3 각각의 변환 열 (레거시 eg_* 는 1번, 없으면 첫 모듈)
 inline constexpr int kEgModuleCount = 3;
 inline constexpr const char* CSV_EXTRA_EG_MODULES =
-    "eg1_count,eg1_battery_v,eg1_internal_temp_c,eg1_voltage_v,eg1_sensor_temp_c,"
-    "eg2_count,eg2_battery_v,eg2_internal_temp_c,eg2_voltage_v,eg2_sensor_temp_c,"
-    "eg3_count,eg3_battery_v,eg3_internal_temp_c,eg3_voltage_v,eg3_sensor_temp_c";
+    "eg1_count,eg1_battery_v,eg1_internal_temp_c,eg1_voltage_v,eg1_sensor_temp_c,eg1_gas_ppb,"
+    "eg2_count,eg2_battery_v,eg2_internal_temp_c,eg2_voltage_v,eg2_sensor_temp_c,eg2_gas_ppb,"
+    "eg3_count,eg3_battery_v,eg3_internal_temp_c,eg3_voltage_v,eg3_sensor_temp_c,eg3_gas_ppb";
 
 // 한 프레임의 EG(0x4C) 모듈 하나. index 는 뷰어 탭 번호(1..3).
 struct EgModule {
@@ -57,11 +57,23 @@ struct EgModule {
     int count = -1;
     double battery_v = NAN;
     double internal_temp_c = NAN;
-    double voltage_v = NAN;
+    double voltage_v = NAN;  // 가스 센서 전압 (raw_adc)
+    double gas_ppb = NAN;    // (voltage_v - 0.825) * 30000
     double sensor_temp_c = NAN;
     std::string reserved;
     std::string hex;
 };
+
+// 가스 농도(ppb). V 는 raw_adc 에서 온 가스 센서 전압(voltage_v). 음수도 그대로 둔다.
+inline constexpr double kEgGasVOffset = 0.825;
+inline constexpr double kEgGasPpbScale = 30000.0;
+inline double eg_gas_ppb(double voltage_v) {
+    if (!std::isfinite(voltage_v)) return NAN;
+    return (voltage_v - kEgGasVOffset) * kEgGasPpbScale;
+}
+inline void fill_eg_gas_ppb(EgModule& m) {
+    if (std::isfinite(m.voltage_v)) m.gas_ppb = eg_gas_ppb(m.voltage_v);
+}
 
 struct Telemetry {
     std::string timestamp;
@@ -95,6 +107,7 @@ struct Telemetry {
     double eg_battery_v = NAN;
     double eg_internal_temp_c = NAN;
     double eg_voltage_v = NAN;
+    double eg_gas_ppb = NAN;
     double eg_sensor_temp_c = NAN;
     std::string eg_reserved;
     // 체인 모듈 3세트. fill_xdata_fields 가 aux_data 에서 채운다.
@@ -191,6 +204,7 @@ inline void apply_legacy_eg_from_modules(Telemetry& t) {
     t.eg_battery_v = NAN;
     t.eg_internal_temp_c = NAN;
     t.eg_voltage_v = NAN;
+    t.eg_gas_ppb = NAN;
     t.eg_sensor_temp_c = NAN;
     t.eg_reserved.clear();
     const EgModule* m = nullptr;
@@ -210,6 +224,7 @@ inline void apply_legacy_eg_from_modules(Telemetry& t) {
     t.eg_battery_v = m->battery_v;
     t.eg_internal_temp_c = m->internal_temp_c;
     t.eg_voltage_v = m->voltage_v;
+    t.eg_gas_ppb = m->gas_ppb;
     t.eg_sensor_temp_c = m->sensor_temp_c;
     t.eg_reserved = m->reserved;
 }
@@ -224,7 +239,9 @@ inline void legacy_eg_into_module1(Telemetry& t) {
     t.eg[0].battery_v = t.eg_battery_v;
     t.eg[0].internal_temp_c = t.eg_internal_temp_c;
     t.eg[0].voltage_v = t.eg_voltage_v;
+    t.eg[0].gas_ppb = std::isfinite(t.eg_gas_ppb) ? t.eg_gas_ppb : eg_gas_ppb(t.eg_voltage_v);
     t.eg[0].sensor_temp_c = t.eg_sensor_temp_c;
+    fill_eg_gas_ppb(t.eg[0]);
     t.eg[0].reserved = t.eg_reserved;
 }
 
@@ -415,9 +432,10 @@ inline std::string telemetry_to_csv_line(const Telemetry& t, bool extra_xdata_id
                 << "," << fmt_num(t.eg_battery_v, 2)
                 << "," << fmt_num(t.eg_internal_temp_c, 2)
                 << "," << fmt_num(t.eg_voltage_v, 6)
-                << "," << fmt_num(t.eg_sensor_temp_c, 2);
+                << "," << fmt_num(t.eg_sensor_temp_c, 2)
+                << "," << fmt_num(t.eg_gas_ppb, 1);
         } else {
-            oss << ",,,,,";
+            oss << ",,,,,,";
         }
         for (int i = 0; i < kEgModuleCount; ++i) {
             const auto& m = t.eg[static_cast<size_t>(i)];
@@ -426,9 +444,10 @@ inline std::string telemetry_to_csv_line(const Telemetry& t, bool extra_xdata_id
                     << "," << fmt_num(m.battery_v, 2)
                     << "," << fmt_num(m.internal_temp_c, 2)
                     << "," << fmt_num(m.voltage_v, 6)
-                    << "," << fmt_num(m.sensor_temp_c, 2);
+                    << "," << fmt_num(m.sensor_temp_c, 2)
+                    << "," << fmt_num(m.gas_ppb, 1);
             } else {
-                oss << ",,,,,";
+                oss << ",,,,,,";
             }
         }
     }

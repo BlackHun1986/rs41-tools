@@ -265,7 +265,8 @@ inline std::string format_xdata_live(const std::vector<XdataBlock>& blocks) {
 //   count          = 헥스 1자리
 //   battery_V      = uint12 / 100
 //   internal_temp_C= int16 signed / 100
-//   voltage_V      = int24 signed * 2.5 / 2^23   (센서 전압, raw_adc)
+//   voltage_V      = int24 signed * 2.5 / 2^23   (가스 센서 전압, raw_adc)
+//   gas_ppb        = (voltage_V - 0.825) * 30000  (가스 농도, 음수 그대로)
 //   sensor_temp_C  = int16 signed / 100  (센서 보드 온도. 습도가 아님)
 //   reserved       = 원시 헥스 2자리
 
@@ -276,6 +277,7 @@ struct EgXdata {
     double battery_v = NAN;
     double internal_temp_c = NAN;
     double voltage_v = NAN;
+    double gas_ppb = NAN;
     double sensor_temp_c = NAN;
     std::string reserved;
     std::string hex;  // 정규화된 헥스 (접두사 없음, 대문자)
@@ -336,6 +338,7 @@ inline EgXdata parse_eg_xdata(const std::string& raw) {
     e.internal_temp_c = static_cast<double>(sign_extend(*tint, 16)) / 100.0;
     const int32_t adc_s = sign_extend(*adc, 24);
     e.voltage_v = static_cast<double>(adc_s) * 2.5 / 8388608.0;  // 2^23
+    e.gas_ppb = eg_gas_ppb(e.voltage_v);
     e.sensor_temp_c = static_cast<double>(sign_extend(*st, 16)) / 100.0;
     e.reserved = (hex.size() >= 24) ? hex.substr(22, 2) : "";
     e.ok = true;
@@ -352,6 +355,7 @@ inline std::string format_eg_decoded(const EgXdata& e) {
         << " batt=" << std::setprecision(2) << e.battery_v << "V"
         << " Tint=" << std::setprecision(2) << e.internal_temp_c << "C"
         << " V=" << std::setprecision(6) << e.voltage_v
+        << " ppb=" << std::setprecision(1) << e.gas_ppb
         << " Ts=" << std::setprecision(2) << e.sensor_temp_c << "C"
         << " reserved=" << e.reserved;
     return oss.str();
@@ -370,7 +374,8 @@ public:
         return {
             {"battery_v", "배터리", "V", NAN, false, 2},
             {"internal_temp_c", "내부 온도", "°C", NAN, false, 2},
-            {"voltage_v", "전압", "V", NAN, false, 6},
+            {"voltage_v", "가스 센서 전압", "V", NAN, false, 6},
+            {"gas_ppb", "가스 농도", "ppb", NAN, false, 1},
             {"sensor_temp_c", "센서 온도", "°C", NAN, false, 2},
         };
     }
@@ -385,7 +390,8 @@ public:
         set(out[0], e.battery_v);
         set(out[1], e.internal_temp_c);
         set(out[2], e.voltage_v);
-        set(out[3], e.sensor_temp_c);
+        set(out[3], e.gas_ppb);
+        set(out[4], e.sensor_temp_c);
         return out;
     }
 };
@@ -408,7 +414,9 @@ inline EgModule eg_module_from(const EgXdata& e, int index) {
     m.battery_v = e.battery_v;
     m.internal_temp_c = e.internal_temp_c;
     m.voltage_v = e.voltage_v;
+    m.gas_ppb = e.gas_ppb;
     m.sensor_temp_c = e.sensor_temp_c;
+    fill_eg_gas_ppb(m);
     m.reserved = e.reserved;
     m.hex = e.hex;
     return m;
@@ -461,6 +469,7 @@ inline void apply_eg_fields(Telemetry& t, const EgXdata& e) {
     t.eg_battery_v = e.battery_v;
     t.eg_internal_temp_c = e.internal_temp_c;
     t.eg_voltage_v = e.voltage_v;
+    t.eg_gas_ppb = e.gas_ppb;
     t.eg_sensor_temp_c = e.sensor_temp_c;
     t.eg_reserved = e.reserved;
 }

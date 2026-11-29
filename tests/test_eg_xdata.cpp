@@ -112,12 +112,13 @@ int main(int argc, char** argv) {
 
     {
         const auto* dec = rs41::XdataRegistry::instance().find(0x4C);
-        if (!dec || dec->field_defs().size() != 4 || dec->field_defs()[0].key != "battery_v" ||
-            dec->field_defs()[2].unit != "V") {
+        if (!dec || dec->field_defs().size() != 5 || dec->field_defs()[0].key != "battery_v" ||
+            dec->field_defs()[2].key != "voltage_v" || dec->field_defs()[2].name != "가스 센서 전압" ||
+            dec->field_defs()[3].key != "gas_ppb" || dec->field_defs()[3].unit != "ppb") {
             std::cerr << "FAIL field_defs()\n";
             ++fail;
         } else {
-            std::cout << "  [OK] field_defs() 4 fields\n";
+            std::cout << "  [OK] field_defs() 5 fields\n";
         }
     }
 
@@ -135,12 +136,14 @@ int main(int argc, char** argv) {
         const std::string dec = rs41::XdataRegistry::instance().decode_block(0x4C, e.hex);
         ok = ok && dec.find("batt=") != std::string::npos;
         const auto fs = rs41::decoded_fields_for_hex(e.hex);
-        ok = ok && fs.size() == 4;
-        if (fs.size() == 4) {
+        ok = ok && fs.size() == 5;
+        if (fs.size() == 5) {
             ok = ok && fs[0].key == "battery_v" && close_to(fs[0].value, r.battery, 1e-9) && fs[0].unit == "V";
             ok = ok && fs[1].key == "internal_temp_c" && close_to(fs[1].value, r.tint, 1e-9);
             ok = ok && fs[2].key == "voltage_v" && close_to(fs[2].value, r.volt, 5e-7) && fs[2].valid;
-            ok = ok && fs[3].key == "sensor_temp_c" && close_to(fs[3].value, r.stemp, 1e-9);
+            ok = ok && fs[3].key == "gas_ppb" && close_to(fs[3].value, rs41::eg_gas_ppb(e.voltage_v), 1e-9) &&
+                 fs[3].unit == "ppb";
+            ok = ok && fs[4].key == "sensor_temp_c" && close_to(fs[4].value, r.stemp, 1e-9);
         }
 
         if (!ok) {
@@ -367,10 +370,50 @@ int main(int argc, char** argv) {
         }
     }
 
+    // 가스 농도: PPB = (V - 0.825) * 30000. 음수는 자르지 않는다.
+    {
+        const struct { double v; double ppb; } cases[] = {
+            {0.825, 0.0},
+            {0.900, 2250.0},
+            {0.825 + 1.0 / 30000.0, 1.0},
+            {0.800, -750.0},
+        };
+        bool ok = true;
+        for (const auto& c : cases) {
+            const double got = rs41::eg_gas_ppb(c.v);
+            if (!close(got, c.ppb, 1e-6)) {
+                std::cerr << "FAIL gas_ppb(V=" << c.v << ") got " << got << " exp " << c.ppb << "\n";
+                ok = false;
+            }
+        }
+        if (!std::isnan(rs41::eg_gas_ppb(NAN))) {
+            std::cerr << "FAIL gas_ppb(NAN) should be NAN\n";
+            ok = false;
+        }
+        // parse 경로: V=0.900 (adc of 0.9 V) → 2250 ppb
+        const int adc900 = static_cast<int>(std::lround(0.900 * 8388608.0 / 2.5));
+        const std::string hx = hex_of(1, 0, 12, 0, adc900, 0, 0);
+        const auto e = rs41::parse_eg_xdata(hx);
+        if (!e.ok || !close(e.voltage_v, 0.900, 1e-6) || !close(e.gas_ppb, 2250.0, 0.05)) {
+            std::cerr << "FAIL parse gas_ppb V=" << e.voltage_v << " ppb=" << e.gas_ppb << "\n";
+            ok = false;
+        }
+        rs41::Telemetry tel;
+        tel.aux_data = hx;
+        rs41::fill_xdata_fields(tel);
+        if (!tel.eg[0].has || !close(tel.eg[0].gas_ppb, 2250.0, 0.05) ||
+            !close(tel.eg_gas_ppb, 2250.0, 0.05)) {
+            std::cerr << "FAIL module/legacy gas_ppb " << tel.eg[0].gas_ppb << "\n";
+            ok = false;
+        }
+        if (ok) std::cout << "  [OK] 가스 농도 PPB = (V-0.825)*30000\n";
+        else ++fail;
+    }
+
     if (fail) {
         std::cerr << "실패한 검사: " << fail << "\n";
         return 1;
     }
-    std::cout << "EG XDATA 16행 + 접두사 변형 + 3모듈 체인 모두 통과.\n";
+    std::cout << "EG XDATA 16행 + 접두사 변형 + 3모듈 체인 + 가스 ppb 모두 통과.\n";
     return 0;
 }

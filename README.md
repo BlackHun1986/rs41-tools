@@ -194,7 +194,8 @@ RS41 은 프레임의 **0x7E AUX 블록**(위치 0x12B, 가변 길이 + CRC16)�
 | `d_cnt` (count) | 1 | 헥스 한 자리 |
 | battery (V) | 3 | uint12 / 100  (예: `00C` → 0.12) |
 | internal_temp (°C) | 4 | int16 signed / 100  (예: `CD67` → -129.53) |
-| voltage (V) | 6 | int24 signed × 2.5 / 2²³  (예: `E0D1E9` → -0.608985) |
+| voltage (V) | 6 | int24 signed × 2.5 / 2²³  (가스 센서 전압, raw_adc. 예: `E0D1E9` → -0.608985) |
+| gas_ppb | (계산) | `(voltage_V - 0.825) × 30000` (가스 농도 ppb, 음수도 그대로) |
 | sensor_temp (°C) | 4 | int16 signed / 100. **센서 보드 온도**이지 습도가 아닙니다 |
 | reserved | 2 | 원시 헥스 |
 

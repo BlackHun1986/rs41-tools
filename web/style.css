@@ -200,3 +200,7 @@ tr.nogps td { color: #7a3b00; }
   .tabbar { padding: 8px; }
   .tabbar button { min-width: 68px; font-size: 14px; }
 }
+
+.stat.stat-highlight { border-color: #1f4e8c; background: #eef4fb; }
+.stat.stat-highlight .v { color: #1f4e8c; font-size: 24px; }
+.stat .hint { font-size: 11px; color: var(--muted); font-weight: 500; margin-top: 4px; }

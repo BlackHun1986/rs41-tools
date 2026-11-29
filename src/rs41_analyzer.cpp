@@ -1052,7 +1052,7 @@ bool write_xdata_dump(const std::string& path, const std::vector<Telemetry>& row
         os = &file;
     }
     *os << "timestamp,frame,alt,instrument_id,module,instrument_name,raw_hex,decoded,"
-           "eg_count,eg_battery_v,eg_internal_temp_c,eg_voltage_v,eg_sensor_temp_c,eg_reserved\n";
+           "eg_count,eg_battery_v,eg_internal_temp_c,eg_voltage_v,eg_sensor_temp_c,eg_gas_ppb,eg_reserved\n";
     int n = 0;
     for (const auto& r : rows) {
         auto blocks = rs41::parse_xdata(r.aux_data);
@@ -1083,12 +1083,13 @@ bool write_xdata_dump(const std::string& path, const std::vector<Telemetry>& row
                         << "," << rs41::fmt_num(e.internal_temp_c, 2)
                         << "," << rs41::fmt_num(e.voltage_v, 6)
                         << "," << rs41::fmt_num(e.sensor_temp_c, 2)
+                        << "," << rs41::fmt_num(e.gas_ppb, 1)
                         << "," << rs41::csv_escape(e.reserved);
                 } else {
-                    *os << ",,,,,,";
+                    *os << ",,,,,,,";
                 }
             } else {
-                *os << ",,,,,,";
+                *os << ",,,,,,,";
             }
             *os << "\n";
             ++n;

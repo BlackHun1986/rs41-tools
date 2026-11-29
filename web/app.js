@@ -178,9 +178,10 @@
   const TAB_KEY = "rs41.viewer.tab";
   const TABS = ["basic", "eg1", "eg2", "eg3", "eg-all", "scanner"];
   const EG_FIELDS = [
+    { key: "gas_ppb", name: "가스 농도", unit: "ppb", prec: 1, prominent: true },
+    { key: "voltage_v", name: "가스 센서 전압", unit: "V", prec: 6 },
     { key: "battery_v", name: "배터리", unit: "V", prec: 2 },
     { key: "internal_temp_c", name: "내부 온도", unit: "°C", prec: 2 },
-    { key: "voltage_v", name: "전압", unit: "V", prec: 6 },
     { key: "sensor_temp_c", name: "센서 온도", unit: "°C", prec: 2 }
   ];
   const EG_COLORS = ["#1f4e8c", "#c0392b", "#1e8449"];
@@ -265,8 +266,13 @@
     html += '<div class="eg-sub">XDATA 기기 0x4C · 데이지체인 번호 ' + daisy + (last.count != null ? ' · 카운트 ' + last.count : "") + '</div>';
     html += '<div class="status-grid">';
     EG_FIELDS.forEach(f => {
-      html += '<div class="stat"><div class="k">' + f.name + (f.unit ? " (" + f.unit + ")" : "") +
-        '</div><div class="v">' + fmt(last[f.key], f.prec, f.unit) + "</div></div>";
+      const cls = f.prominent ? "stat stat-highlight" : "stat";
+      html += '<div class="' + cls + '"><div class="k">' + f.name + (f.unit ? " (" + f.unit + ")" : "") +
+        '</div><div class="v">' + fmt(last[f.key], f.prec, f.unit) + "</div>";
+      if (f.key === "gas_ppb" && Number.isFinite(last.gas_ppb) && last.gas_ppb < 0) {
+        html += '<div class="hint">센서 전압이 0.825 V보다 낮습니다 (음수 그대로 표시)</div>';
+      }
+      html += "</div>";
     });
     html += "</div>";
     html += '<section class="card"><h2>시간 추이</h2><div class="trend-grid">';
