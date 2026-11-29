@@ -183,6 +183,8 @@ RS41 은 프레임의 **0x7E AUX 블록**(위치 0x12B, 가변 길이 + CRC16)�
 | 0x08 | CFH (Cryogenic Frost Point Hygrometer) |
 | 0x4C | EG Radiosonde (내장 변환기) |
 
+**XDATA 는 그 프레임에 실제로 실려 온 것만 기록합니다.** (예전 수신기는 XDATA 가 빠진 프레임에 직전 XDATA 를 이어 써서, EG 가 멈춰도 마지막 값이 몇 시간씩 평평하게 남았습니다.) 그렇게 기록된 옛 CSV 는 그대로 두고, 뷰어가 같은 슬롯에서 직전과 헥스(카운트 포함)가 똑같은 EG 패킷을 반복으로 보고 그래프에서 뺍니다 (프레임 표에 “반복·제외”, EG 탭에 제외한 행 수). 시간 그래프는 30초보다 긴 빈틈을 선으로 잇지 않습니다.
+
 ### EG Radiosonde (기기 ID 0x4C, `4C01...`)
 
 내장 `EgXdataDecoder` 가 이 ID 를 변환합니다. 입력은 `xdata=4C01` + 본문 20헥스이거나, 접두사 없는 `4C01...` 입니다(대소문자 무시).
@@ -427,6 +429,26 @@ cmake --build build-aarch64 -j
 
 웹의 요청은 `X-Requested-With: rs41` 헤더가 있어야 처리됩니다 (다른 웹페이지가 LAN 에서 몰래 요청하는 것을 막는 최소 장치; 인증은 아닙니다).
 
+#### 모델 판별 (RS41 / M10 / M20 / iMet-54 / iMet-4)
+
+**1회 스캔**을 누르면 스펙트럼과 함께 피크마다 존데 모델을 판별해 그래프의 피크 위와 표의 **모델** 열에 표시합니다 (연속 스캔은 수신을 덜 끊도록 판별하지 않고 마지막 판별 결과를 ±10 kHz 안의 피크에 다시 씁니다).
+
+- `rs41_scan` 이 중심당 캡처를 `spectrum_identify_s` (기본 2.5초, 프레임이 1초마다라 2–3개)로 늘려 IQ 를 메모리에 두고, 스펙트럼을 내자마자 끝납니다 → 수신은 곧바로 재개됩니다 (스캔 정지 시간이 약 4초 늘어남).
+- 백그라운드(새 세션, nice 10)에서 피크마다 `rs41_iqdec` 와 같은 데시메이터로 채널을 잘라(RS41/iMet 48 kHz, M10/M20 96 kHz) `rs41mod`, `m10mod`, `m20mod`, `imet54mod`, `imet4iq` 에 각각 넣고, CRC/체크섬이 맞는 프레임(JSON 또는 `[OK]`, RS41 은 시리얼 줄)이 가장 많은 디코더를 그 피크의 모델로 `<control_dir>/scan_ident.json` 에 씁니다. 프레임이 하나도 없으면 “모델 미확인”.
+- 표의 **“M10 로 수신”** 같은 버튼은 주파수와 함께 모델도 바꿉니다: 설정 파일에 `freq=` 와 `model=` 을 저장하고 해당 디코더로 수신합니다 (`airspy_rx → rs41_iqdec → m10mod --json ...`). 판별되지 않은 피크는 지금 모델 그대로 수신합니다. **RS41 이 기본**이며 `model=` 키가 없으면 rs41 입니다.
+- CSV 는 존데마다 따로 생깁니다: `M10-xxx_날짜.csv`, `M20-xxx_...`, `IMET5-xxx_...`, iMet-4 는 시리얼을 보내지 않아 `IMET4-<주파수kHz>_...`. 뷰어 목록에 모델 이름이 같이 나오고 기본 값(위치/고도/온도/습도/기압이 있으면)과 지도는 같은 화면으로 봅니다.
+- 디코더 설치: `sudo raspberrypi/build_rs1729_decoders.sh /usr/local/src/rs1729-RS` (m10mod, m20mod(=mXXmod.c), imet54mod, imet4iq).
+
+## 비행 자동 감지와 EDT 파일
+
+`rs41_web` 이 30초마다 바뀐 CSV 를 읽어 비행을 찾고, 비행마다 EDT 텍스트 파일을 CSV 옆(`output_dir`)에 `<serial>_<발사UTC YYYYMMDD_HHMMSS>.edt` 로 씁니다 (데이터 CSV 는 읽기만 함). 뷰어 왼쪽 **비행 EDT** 목록에서 내려받습니다 (`/api/edt`, `/api/download?file=...`, 인증 프록시 경유).
+
+- **시작**: GPS 가 유효한 프레임만 세어, GPS 고도가 `flight_detect_frames` (기본 10) 프레임 연속으로 오르면 그 연속 구간의 첫 프레임(오르기 직전 프레임)을 발사로 봅니다.
+- **끝**: 비행 중 고도가 N 프레임 연속으로 내려가면 그 시점(N 번째 하강 프레임)에서 끝 (`flight_end=peak` 이면 최고점). 아직 내려가지 않았으면 “기록 중” 으로 계속 갱신합니다.
+- GPS 프레임 사이가 `flight_gap_s` (기본 60초)보다 벌어지면 연속 횟수를 다시 셉니다. GPS 없는 프레임도 비행 구간 안이면 EDT 에 넣고 위치/고도 칸은 `edt_missing` (기본 `-`).
+- 형식은 Vaisala MW41 EDT 텍스트 내보내기를 본뜸: 머리말(`이름<탭>값`: 시리얼, 형식, 주파수, 발사 시각/위치, 최고 고도, 끝, 상태), 빈 줄, 열 이름 줄, 단위 줄, 데이터. 기본 열: `Elapsed time (s)`, `TimeUTC`, `P (hPa)`, `Temp (degC)`, `RH (%)`, `Dewp (degC, Magnus)`, `Speed (m/s)`, `Dir (deg, 바람이 불어오는 방향 = 진행 방향+180)`, `Ecomp`, `Ncomp (m/s)`, `HeightMSL (m, GPS)`, `GeoPot (gpm)`, `Lat`, `Lon`, `AscRate (m/s)`. 순서/선택은 `edt_columns=`, 구분자는 `edt_separator=`. 열 정의는 `src/rs41_flight.hpp` 의 `edt_columns()` 표 한 곳에 있습니다.
+- RS41-SG 처럼 기압 센서가 없으면 `P` 는 비어 있습니다 (GPS 고도에서 계산하지 않음).
+
 ## 시험
 
 Linux:
@@ -434,6 +456,8 @@ Linux:
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 ./build/test_eg_xdata samples/eg_xdata_4C01_reference.csv
+./build/test_xdata_stale   # 수신기가 XDATA 를 이어 쓰지 않는지 + 뷰어의 반복 XDATA 표시
+./build/test_flight        # 비행 자동 감지 (연속 상승/하강)
 bash tests/smoke.sh
 ```
 

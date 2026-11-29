@@ -37,6 +37,7 @@ static void usage(const char* a0) {
         << "  --in-rate HZ        입력 샘플율 (Airspy R2: 2500000 또는 10000000) [필수]\n"
         << "  --in-format s16|f32 입력 형식 (기본 s16 = airspy_rx -t 2)\n"
         << "  --out-rate HZ       목표 출력율 (기본 48000; 실제는 입력율/정수)\n"
+        << "  --passband HZ       통과 대역 한쪽 폭 (기본 10000; M10/M20 은 16000)\n"
         << "  --shift HZ          신호가 입력 중심보다 위(+)/아래(-)로 벗어난 양 (기본 0)\n"
         << "  --ppm N             SDR 수정 발진기 오차 ppm (+ = 클럭이 빠름). --center-mhz 와 함께 사용\n"
         << "  --center-mhz F      SDR 중심 주파수 (ppm 보정 계산용)\n"
@@ -87,6 +88,7 @@ struct Pump {
 
 int main(int argc, char** argv) {
     double in_rate = 0, out_rate = rs41iq::kTargetOutRate, shift = 0, ppm = 0, center_mhz = 0;
+    double passband = rs41iq::kPassbandHz;
     bool f32 = false, print_rate = false;
     int cmd_start = -1;
     for (int i = 1; i < argc; ++i) {
@@ -100,6 +102,7 @@ int main(int argc, char** argv) {
         if (a == "-h" || a == "--help") { usage(argv[0]); return 0; }
         else if (a == "--in-rate") need(in_rate);
         else if (a == "--out-rate") need(out_rate);
+        else if (a == "--passband") need(passband);
         else if (a == "--shift") need(shift);
         else if (a == "--ppm") need(ppm);
         else if (a == "--center-mhz") need(center_mhz);
@@ -125,7 +128,7 @@ int main(int argc, char** argv) {
     }
     // 클럭이 ppm 만큼 빠르면 LO 가 f*(1+e) 가 되어 신호가 f*e 만큼 아래로 보인다 → 그만큼 올려준다.
     const double shift_total = shift - center_mhz * 1e6 * ppm * 1e-6;
-    rs41iq::Decimator dec(in_rate, shift_total, out_rate);
+    rs41iq::Decimator dec(in_rate, shift_total, out_rate, passband);
     const auto& pl = dec.plan();
     if (print_rate) {
         std::printf("%ld\n", pl.out_rate_int());

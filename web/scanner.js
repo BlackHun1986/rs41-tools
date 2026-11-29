@@ -99,7 +99,7 @@
       ctx.fillStyle = "#d35400"; ctx.textAlign = "left"; ctx.textBaseline = "top";
       const lbl = "수신 " + rxf.toFixed(3);
       const tx = sx(rxf) + 4 + 80 > pad.l + iw ? sx(rxf) - 84 : sx(rxf) + 4;
-      ctx.fillText(lbl, tx, pad.t + 2);
+      ctx.fillText(lbl, tx, pad.t + ih - 16);  // 위쪽은 피크 모델 라벨 자리
     }
     if (!above) {
       ctx.fillStyle = "#5c6b7a"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
@@ -124,7 +124,15 @@
       ctx.fillStyle = "#c0392b";
       ctx.beginPath(); ctx.arc(x, y, 3, 0, 2 * Math.PI); ctx.fill();
       ctx.fillStyle = "#222"; ctx.textAlign = "center"; ctx.textBaseline = "bottom"; ctx.font = "11px sans-serif";
-      ctx.fillText(p.freq_mhz.toFixed(3), Math.max(pad.l + 24, Math.min(pad.l + iw - 24, x)), Math.max(pad.t + 12, y - 4));
+      const lx = Math.max(pad.l + 24, Math.min(pad.l + iw - 24, x));
+      const ly = Math.max(pad.t + 26, y - 4);
+      ctx.fillText(p.freq_mhz.toFixed(3), lx, ly);
+      const idn = identFor(p.freq_mhz);
+      if (idn) {
+        ctx.font = "bold 12px sans-serif";
+        ctx.fillStyle = idn.running ? "#8a6100" : (MODEL_COLORS[idn.model || "unknown"] || "#333");
+        ctx.fillText(idn.label, lx, ly - 13);
+      }
     });
   }
 
@@ -168,24 +176,46 @@
     ctx.fillText("워터폴 (위=최신)", pad.l + iw - 4, h - 4);
   }
 
+  // T-16: 피크별 모델 판별 결과 (rs41_scan → scan_ident.json). 같은 스캔이 아니어도 ±10 kHz 안이면 마지막 판별을 쓴다.
+  const MODEL_COLORS = { rs41: "#1f4e8c", m10: "#8e44ad", m20: "#8e44ad", imet54: "#16a085", imet4: "#16a085", unknown: "#7f8c8d" };
+  function identFor(fmhz) {
+    const id = S.ident;
+    if (!id || !id.peaks) return null;
+    let best = null, bd = 0.010;
+    id.peaks.forEach((p) => {
+      const d = Math.abs(p.freq_mhz - fmhz);
+      if (d <= bd) { bd = d; best = p; }
+    });
+    if (!best) return null;
+    if (!best.model) return { running: id.state === "running", label: id.state === "running" ? "판별 중…" : "?", model: "" };
+    return { running: false, label: best.model === "unknown" ? "모델 미확인" : best.label, model: best.model === "unknown" ? "" : best.model,
+      serial: best.serial || "", frames: best.frames || 0 };
+  }
+
   function renderPeaks() {
     const tb = $("#scan-peaks");
     const r = S.result;
     if (!r || !r.peaks || !r.peaks.length) {
-      tb.innerHTML = '<tr><td colspan="5" class="empty">' + (r ? "검출된 신호가 없습니다 (바닥 위 " + "8 dB 이상 없음)." : "스캔 결과가 없습니다.") + "</td></tr>";
+      tb.innerHTML = '<tr><td colspan="6" class="empty">' + (r ? "검출된 신호가 없습니다 (바닥 위 " + "8 dB 이상 없음)." : "스캔 결과가 없습니다.") + "</td></tr>";
       return;
     }
     const rxf = S.rx && Number.isFinite(S.rx.freq_mhz) ? S.rx.freq_mhz : r.rx_freq_mhz;
     const rows = r.peaks.slice().sort((a, b) => b.above_db - a.above_db);
     tb.innerHTML = rows.map((p) => {
       const cur = rxf && Math.abs(p.freq_mhz - rxf) < 0.006;
+      const idn = identFor(p.freq_mhz);
+      const mcell = idn ? '<b style="color:' + (idn.running ? "#8a6100" : (MODEL_COLORS[idn.model || "unknown"] || "#333")) + '">' + esc(idn.label) + "</b>" +
+        (idn.serial ? '<div class="sub">' + esc(idn.serial) + "</div>" : "") : '<span class="sub">1회 스캔으로 판별</span>';
+      const model = idn && idn.model ? idn.model : "";
+      const btnText = model ? idn.label + " 로 수신" : "이 주파수로 수신";
       return '<tr class="' + (cur ? "rx" : "") + '"><td class="num"><b>' + p.freq_mhz.toFixed(3) + "</b>" +
-        (cur ? '<span class="tag">수신 중</span>' : "") + '</td><td class="num">+' + p.above_db.toFixed(1) + ' dB</td><td class="num">' +
+        (cur ? '<span class="tag">수신 중' + (S.rx && S.rx.model && S.rx.model !== "rs41" ? " · " + esc(S.rx.model.toUpperCase()) : "") + '</span>' : "") +
+        '</td><td>' + mcell + '</td><td class="num">+' + p.above_db.toFixed(1) + ' dB</td><td class="num">' +
         p.dbfs.toFixed(1) + '</td><td class="num">' + p.bw_khz.toFixed(1) + ' kHz</td><td>' +
-        (cur ? "" : '<button class="btn tune-btn" type="button" data-f="' + p.freq_mhz.toFixed(3) + '">이 주파수로 수신</button>') +
+        (cur ? "" : '<button class="btn tune-btn" type="button" data-f="' + p.freq_mhz.toFixed(3) + '" data-m="' + model + '">' + btnText + "</button>") +
         "</td></tr>";
     }).join("");
-    tb.querySelectorAll(".tune-btn").forEach((b) => { b.onclick = () => tune(b.getAttribute("data-f")); });
+    tb.querySelectorAll(".tune-btn").forEach((b) => { b.onclick = () => tune(b.getAttribute("data-f"), b.getAttribute("data-m")); });
   }
 
   function renderWarn() {
@@ -236,6 +266,8 @@
       return;
     }
     S.rx = d.rx;
+    const identKey = d.ident ? JSON.stringify(d.ident) : "";
+    if (identKey !== S.identKey) { S.identKey = identKey; S.ident = d.ident || null; drawSpectrum(); renderPeaks(); }
     const st = d.status;
     const wasBusy = S.busy;
     if (d.result) onResult(d.result);
@@ -258,10 +290,13 @@
     if (st && st.state === "error" && !S.result) setStatus("스캔 실패: " + (st.msg || ""), "err");
   }
 
-  async function startScan() {
+  async function startScan(identify) {
     if (!S.enabled || S.busy) return;
     const g = parseInt($("#scan-gain").value, 10);
-    const q = Number.isFinite(g) ? "?gain=" + g : "";
+    const qs = [];
+    if (Number.isFinite(g)) qs.push("gain=" + g);
+    if (identify === true) qs.push("identify=1");  // 1회 스캔만 모델 판별 (연속 스캔은 수신을 덜 끊게 생략)
+    const q = qs.length ? "?" + qs.join("&") : "";
     setBusy(true);
     setStatus("스캔을 요청했습니다…", "busy");
     S.msg = "";
@@ -272,20 +307,22 @@
     } catch (e) { setBusy(false); setStatus("스캔 요청 실패: 서버에 연결할 수 없습니다.", "err"); }
   }
 
-  async function tune(f) {
+  async function tune(f, model) {
     const rxf = f;
-    if (!window.confirm("수신 주파수를 " + rxf + " MHz 로 바꾸고 설정 파일(freq=)에 저장한 뒤 수신기를 다시 시작합니다. 계속할까요?")) return;
+    const mname = model ? model.toUpperCase() : "";
+    const dec = model ? " (" + mname + " 디코더, 별도 CSV)" : "";
+    if (!window.confirm("수신 주파수를 " + rxf + " MHz" + dec + " 로 바꾸고 설정 파일(freq=" + (model ? ", model=" : "") + ")에 저장한 뒤 수신기를 다시 시작합니다. 계속할까요?")) return;
     S.live = false; const lv = $("#scan-live"); if (lv) lv.checked = false;
     setStatus("주파수를 " + rxf + " MHz 로 바꾸는 중…", "busy");
     try {
-      const r = await fetch("/api/tune?freq=" + encodeURIComponent(rxf), { method: "POST", headers: HDR });
+      const r = await fetch("/api/tune?freq=" + encodeURIComponent(rxf) + (model ? "&model=" + encodeURIComponent(model) : ""), { method: "POST", headers: HDR });
       const d = await r.json();
       if (d.ok) {
         S.msg = "tune";
-        setStatus("수신 주파수를 " + d.freq_mhz.toFixed(3) + " MHz 로 변경했습니다. " + (d.persisted ? "(설정 파일에 저장됨)" : "(설정 파일에는 저장되지 않음: " + (d.msg || "") + ")"),
+        setStatus("수신 주파수를 " + d.freq_mhz.toFixed(3) + " MHz" + (d.model && d.model !== "rs41" ? " (" + d.model.toUpperCase() + ")" : "") + " 로 변경했습니다. " + (d.persisted ? "(설정 파일에 저장됨)" : "(설정 파일에는 저장되지 않음: " + (d.msg || "") + ")"),
           d.persisted ? "" : "err");
         setTimeout(() => { S.msg = ""; }, 8000);
-        S.rx = { freq_mhz: d.freq_mhz, state: "rx" };
+        S.rx = { freq_mhz: d.freq_mhz, model: d.model || model || "rs41", state: "rx" };
         renderAll();
       } else {
         setStatus("주파수 변경 실패: " + (d.msg || r.status), "err");
@@ -300,7 +337,7 @@
       setStatus("연속 스캔을 10분 후 자동으로 껐습니다.", "");
       return;
     }
-    if (Date.now() >= S.nextAt) startScan();
+    if (Date.now() >= S.nextAt) startScan(false);
   }
 
   function bindHover() {
@@ -323,7 +360,7 @@
 
   function init() {
     if (!$("#scanner")) return;
-    $("#scan-once").onclick = startScan;
+    $("#scan-once").onclick = () => startScan(true);
     $("#scan-live").onchange = (e) => {
       S.live = e.target.checked;
       if (S.live) { S.liveStart = Date.now(); S.nextAt = 0; liveTick(); }

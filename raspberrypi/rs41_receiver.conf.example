@@ -45,6 +45,27 @@ device=0
 # spectrum_capture_s=0.5
 # spectrum_threshold_db=8
 # spectrum_tool=rs41_scan
+# 1회 스캔 때 피크별 모델 판별용 캡처 길이 (초, 0 이면 판별 안 함). 캡처가 이만큼 길어지고, 디코딩은 수신 재개 후 백그라운드
+# spectrum_identify_s=2.5
+
+# --- 존데 모델 (스캐너에서 모델이 판별된 피크를 고르면 자동으로 바뀜). 기본 rs41 ---
+# model=rs41            # rs41 | m10 | m20 | imet54 | imet4
+# decoder_m10=m10mod    # raspberrypi/build_rs1729_decoders.sh 로 설치
+# decoder_m20=m20mod
+# decoder_imet54=imet54mod
+# decoder_imet4=imet4iq
+
+# --- 비행 자동 감지 + EDT 파일 (rs41_web 이 처리, output_dir 에 <serial>_<발사UTC>.edt) ---
+# GPS 가 유효한 프레임만 셈. GPS 고도가 N 프레임 연속 상승하면 그 첫 프레임부터 비행 시작,
+# 비행 중 N 프레임 연속 하강하면 그 시점에서 끝 (flight_end=peak 이면 최고점에서 끝).
+# flight_detect_frames=10
+# flight_end=detect      # detect | peak
+# flight_gap_s=60        # GPS 프레임 사이가 이보다 벌어지면 연속 횟수를 다시 셈
+# edt_enabled=1
+# EDT 열 순서/선택 (키: elapsed,time,p,t,rh,dewp,wspd,wdir,ecomp,ncomp,height,geopot,lat,lon,ascrate,sats,frame,batt,gas)
+# edt_columns=elapsed,time,p,t,rh,dewp,wspd,wdir,ecomp,ncomp,height,geopot,lat,lon,ascrate
+# edt_separator=tab      # tab | space | comma | semicolon
+# edt_missing=-
 
 # 기본은 IQ (sox 불필요, Pi 에 적합)
 iq=1

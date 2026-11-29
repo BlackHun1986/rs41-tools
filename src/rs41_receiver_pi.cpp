@@ -41,6 +41,7 @@ static void print_usage(const char* argv0) {
         << "  --gain G             이득 dB, -1 이면 AGC\n"
         << "  --device N           장치 번호/시리얼\n"
         << "  --decoder PATH       rs41mod 경로\n"
+        << "  --model M            존데 모델 rs41(기본)|m10|m20|imet54|imet4 (설정 model=, decoder_m10= 등)\n"
         << "  --rtl-fm PATH        rtl_fm 경로\n"
         << "  --sdr rtlsdr|airspy  SDR 백엔드 (기본 rtlsdr). airspy: airspy_rx | rs41_iqdec | rs41mod\n"
         << "  --airspy-rate HZ     2500000 (기본) 또는 10000000 (Airspy R2)\n"
@@ -99,6 +100,7 @@ static int process_offline(Options& opt, FrameHandlers& h, Logger& log) {
 // 웹 뷰어는 Airspy 를 직접 열 수 없으므로(한 번에 한 프로세스) 이 데몬이 수신 파이프라인을 멈춘 뒤
 // rs41_scan 을 실행하고, 끝나면 새 세션으로 수신을 재개한다. 새 세션이므로 잠금/스캔 타이머는 처음부터 다시 센다.
 static rs41ctl::Paths g_ctl;
+static std::string g_model = "rs41";  // rx.json 에 보여 줄 현재 모델
 static const int kPausedForControl = 3;
 
 static bool control_pending() {
@@ -108,7 +110,7 @@ static bool control_pending() {
 static void write_rx_state(double freq_mhz, const char* state) {
     if (!g_ctl.enabled()) return;
     std::ostringstream o;
-    o << "{\"freq_mhz\":" << rs41ctl::fmt_freq(freq_mhz) << ",\"state\":\"" << state << "\",\"epoch\":"
+    o << "{\"freq_mhz\":" << rs41ctl::fmt_freq(freq_mhz) << ",\"model\":\"" << g_model << "\",\"state\":\"" << state << "\",\"epoch\":"
       << static_cast<long long>(std::time(nullptr)) << "}";
     rs41ctl::write_atomic(g_ctl.rx_json(), o.str());
 }
@@ -144,17 +146,39 @@ static void handle_tune(Options& opt, Logger& log, size_t& idx) {
         return;
     }
     f = std::round(f * 1000.0) / 1000.0;  // 1 kHz 단위
+    // T-16: 스캐너에서 고른 피크의 모델 (없으면 지금 모델 유지). 디코더가 없으면 거부.
+    std::string model = opt.model;
+    if (kv.count("model") && !kv.at("model").empty()) {
+        const sonde::Model* md = sonde::find(kv.at("model"));
+        if (!md) {
+            rs41ctl::write_atomic(g_ctl.tune_res(), "{\"ok\":false,\"id\":" + json_q(id) +
+                                                        ",\"msg\":" + json_q("알 수 없는 모델: " + kv.at("model")) + "}");
+            return;
+        }
+        model = md->key;
+        const std::string dec = rs41rx::decoder_for_model(opt, model);
+        if (!rs41rx::file_on_path(dec) && !rs41rx::exists_file(dec)) {
+            rs41ctl::write_atomic(g_ctl.tune_res(), "{\"ok\":false,\"id\":" + json_q(id) + ",\"msg\":" +
+                                                        json_q(std::string(md->label) + " 디코더를 찾을 수 없습니다: " + dec) + "}");
+            log.warn("웹 주파수 변경 거부: 디코더 없음 " + dec);
+            return;
+        }
+    }
+    const std::string old_model = opt.model;
+    opt.model = model;
     const double old = opt.freq_mhz;
     opt.freq_mhz = f;
     opt.scan.assign(1, f);
     idx = 0;
     std::string perr;
-    const bool persisted = rs41ctl::persist_freq(opt.config_path, f, perr);
+    bool persisted = rs41ctl::persist_freq(opt.config_path, f, perr);
+    if (persisted && !rs41ctl::persist_model(opt.config_path, model, perr)) persisted = false;
     std::string msg = persisted ? "설정 파일 freq= 를 저장하고 수신기를 다시 시작했습니다."
                                 : "수신기를 다시 시작했지만 설정 파일에는 저장하지 못했습니다: " + perr;
-    log.info("웹 주파수 변경: " + rs41::fmt_num(old, 3) + " → " + rs41ctl::fmt_freq(f) + " MHz  " + msg);
+    log.info("웹 주파수 변경: " + rs41::fmt_num(old, 3) + " → " + rs41ctl::fmt_freq(f) + " MHz, 모델 " + old_model +
+             " → " + model + "  " + msg);
     rs41ctl::write_atomic(g_ctl.tune_res(), "{\"ok\":true,\"id\":" + json_q(id) + ",\"freq_mhz\":" +
-                                                rs41ctl::fmt_freq(f) + ",\"persisted\":" +
+                                                rs41ctl::fmt_freq(f) + ",\"model\":" + json_q(model) + ",\"persisted\":" +
                                                 (persisted ? "true" : "false") + ",\"msg\":" + json_q(msg) + "}");
 }
 
@@ -191,6 +215,14 @@ static void handle_scan(Options& opt, Logger& log) {
                       " --rx-freq " + rs41ctl::fmt_freq(opt.freq_mhz);
     if (!opt.airspy_serial.empty()) cmd += " --serial " + quote_arg(opt.airspy_serial);
     if (opt.airspy_bias_tee) cmd += " --bias-tee";
+    // T-16: 1회 스캔(identify=1)이면 피크별 모델 판별 (캡처만 조금 길어지고, 디코딩은 수신 재개 후 백그라운드)
+    const bool identify = kv.count("identify") && kv.at("identify") == "1" && opt.spectrum_identify_s > 0;
+    if (identify) {
+        cmd += " --identify-out " + quote_arg(g_ctl.scan_ident()) + " --identify-seconds " +
+               rs41::fmt_num(opt.spectrum_identify_s, 1);
+        for (const auto& m : sonde::models())
+            cmd += " --id-decoder " + quote_arg(std::string(m.key) + "=" + rs41rx::decoder_for_model(opt, m.key));
+    }
     log.info("스펙트럼 스캔: 수신을 잠시 멈추고 " + std::to_string(opt.spectrum_rate / 1000) + " kS/s, gain " +
              std::to_string(gain) + " 로 400–406 MHz 를 캡처합니다.");
     write_status("running", id, "수신 일시 중지, 스캔 중");
@@ -254,6 +286,9 @@ static int run_pipeline_session(Options& opt, FrameHandlers& h, Logger& log, Gpi
     const bool have_sox = rs41rx::file_on_path(opt.sox) || rs41rx::exists_file(opt.sox);
     std::string note;
     h.tracker.default_freq_mhz = opt.freq_mhz;
+    h.model = opt.model;
+    g_model = opt.model;
+    h.nogps = opt.nogps_frames && opt.model == "rs41";  // GPS 없는 프레임 복원은 rs41mod 텍스트 전용
     const std::string cmd = rs41rx::build_pipeline(opt, have_sox && opt.force_sox, note);
     log.info(note);
     log.info("주파수 " + rs41::fmt_num(opt.freq_mhz, 6) + " MHz  명령: " + cmd);
@@ -382,6 +417,10 @@ int main(int argc, char** argv) {
             opt.device = need("--device");
         } else if (a == "--decoder") {
             opt.decoder = need("--decoder");
+        } else if (a == "--model") {
+            const sonde::Model* md = sonde::find(need("--model"));
+            if (!md) { std::cerr << "--model 은 rs41|m10|m20|imet54|imet4\n"; std::exit(2); }
+            opt.model = md->key;
         } else if (a == "--rtl-fm") {
             opt.rtl_fm = need("--rtl-fm");
         } else if (a == "--sox") {
@@ -471,6 +510,9 @@ int main(int argc, char** argv) {
                 merged.device = need();
             } else if (a == "--decoder") {
                 merged.decoder = need();
+            } else if (a == "--model") {
+                const sonde::Model* md = sonde::find(need());
+                if (md) merged.model = md->key;
             } else if (a == "--rtl-fm") {
                 merged.rtl_fm = need();
             } else if (a == "--sox") {
@@ -591,7 +633,8 @@ int main(int argc, char** argv) {
     h.udp = udp.ready() ? &udp : nullptr;
     h.log = &log;
     h.echo_live = true;
-    h.nogps = opt.nogps_frames;
+    h.nogps = opt.nogps_frames && opt.model == "rs41";
+    h.model = opt.model;
     h.tracker.default_freq_mhz = opt.freq_mhz;
 
     if (!opt.json_file.empty()) {

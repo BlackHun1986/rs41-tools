@@ -113,6 +113,8 @@ struct Telemetry {
     std::string eg_reserved;
     // 체인 모듈 3세트. fill_xdata_fields 가 aux_data 에서 채운다.
     std::array<EgModule, kEgModuleCount> eg{};
+    // 웹 뷰어 표시용: 이 행의 EG 패킷 중 직전과 똑같은(헥스+카운트) 반복이 있어 뺐음 (StaleXdataFilter).
+    bool xdata_stale = false;
 };
 
 inline std::string trim(std::string s) {
@@ -253,7 +255,9 @@ inline bool eg_module_has_values(const EgModule& m) {
 
 // dst 에 없는 센서/형식 값을 src 에서 채운다 (JSON 에 PTU 가 빠지고 텍스트에는 있을 때, 또는
 // 직전 프레임 값을 잠시 이어 쓸 때). 위치는 복사하지 않는다.
-inline void fill_missing_telemetry(Telemetry& dst, const Telemetry& src) {
+// with_xdata=false 면 XDATA(aux_data, EG 모듈)는 절대 복사하지 않는다: XDATA 는 그 프레임에 실제로
+// 실려 온 것만 기록해야 한다 (이어 쓰면 EG 가 멈춰도 마지막 값이 몇 시간이고 평평하게 남는다).
+inline void fill_missing_telemetry(Telemetry& dst, const Telemetry& src, bool with_xdata = true) {
     if (!valid_temp(dst.temp) && valid_temp(src.temp)) dst.temp = src.temp;
     if (!valid_humidity(dst.humidity) && valid_humidity(src.humidity)) dst.humidity = src.humidity;
     if (!valid_pressure(dst.pressure) && valid_pressure(src.pressure)) dst.pressure = src.pressure;
@@ -263,11 +267,12 @@ inline void fill_missing_telemetry(Telemetry& dst, const Telemetry& src) {
     if ((dst.type.empty() || dst.type == "RS41") && !src.type.empty() && src.type != "RS41") {
         dst.type = src.type;
     }
-    if (dst.aux_data.empty() && !src.aux_data.empty()) dst.aux_data = src.aux_data;
+    if (with_xdata && dst.aux_data.empty() && !src.aux_data.empty()) dst.aux_data = src.aux_data;
     if (dst.burst_timer.empty() && !src.burst_timer.empty()) {
         dst.burst_timer = src.burst_timer;
         dst.bt_seconds = src.bt_seconds;
     }
+    if (!with_xdata) return;
     bool any_eg = false;
     for (int i = 0; i < kEgModuleCount; ++i) {
         if (!dst.eg[i].has && src.eg[i].has) dst.eg[i] = src.eg[i];
@@ -275,6 +280,56 @@ inline void fill_missing_telemetry(Telemetry& dst, const Telemetry& src) {
     }
     if (any_eg) apply_legacy_eg_from_modules(dst);
 }
+
+// 옛 수신기(T-14 수정 전)는 EG 패킷이 끊겨도 마지막 XDATA 를 계속 이어 써서 CSV 에 같은 헥스가
+// 몇 시간씩 반복된다. EG 카운트(니블)는 패킷마다 바뀌므로, 같은 슬롯에서 직전에 본 헥스와 완전히 같으면
+// 실제 수신이 아니라 이어 쓴 값으로 보고 그 슬롯을 비운다 (데이터 파일은 그대로 두고 화면에서만 뺀다).
+struct StaleXdataFilter {
+    std::string serial;
+    std::array<std::string, kEgModuleCount> last{};
+    size_t stale_rows = 0;
+
+    void reset() {
+        serial.clear();
+        last = {};
+    }
+    // t 에서 반복 슬롯을 비웠으면 true (t.xdata_stale 도 켬).
+    bool apply(Telemetry& t) {
+        if (t.serial != serial) {
+            reset();
+            serial = t.serial;
+        }
+        bool removed = false;
+        for (int i = 0; i < kEgModuleCount; ++i) {
+            auto& m = t.eg[static_cast<size_t>(i)];
+            if (!m.has || m.hex.empty()) continue;
+            if (m.hex == last[static_cast<size_t>(i)]) {
+                m = EgModule{};
+                removed = true;
+            } else {
+                last[static_cast<size_t>(i)] = m.hex;
+            }
+        }
+        if (!removed) return false;
+        t.xdata_stale = true;
+        ++stale_rows;
+        apply_legacy_eg_from_modules(t);
+        return true;
+    }
+    // 이미 걸러진 행들 뒤에 이어서 걸러야 할 때 (라이브 버퍼를 CSV 로 채운 직후).
+    void prime(const std::vector<Telemetry>& rows) {
+        reset();
+        if (rows.empty()) return;
+        serial = rows.back().serial;
+        for (int i = 0; i < kEgModuleCount; ++i) {
+            for (auto it = rows.rbegin(); it != rows.rend(); ++it) {
+                if (it->serial != serial) break;
+                const auto& m = it->eg[static_cast<size_t>(i)];
+                if (m.has && !m.hex.empty()) { last[static_cast<size_t>(i)] = m.hex; break; }
+            }
+        }
+    }
+};
 
 inline bool looks_sentinel_number(double v, const std::string& kind) {
     if (!std::isfinite(v)) return true;

@@ -285,3 +285,20 @@ html.view-mobile .wrap, html.view-mobile .tabbar { max-width: 560px; margin-left
 html.view-mobile header { max-width: 560px; margin: 0 auto; }
 html.view-mobile body { background: #dfe4ea; }
 html.view-mobile .wrap { background: var(--bg); min-height: 100vh; }
+
+/* T-14: 반복(이어 쓴) XDATA 표시 */
+.xstale { display: inline-block; font-size: 11px; padding: 0 5px; border-radius: 8px; background: #fde7d6; color: #a0461a; }
+.xstale-note { color: #a0461a; }
+
+/* T-15: EDT 목록 */
+.edt-head { margin-top: 16px !important; }
+.edt-hint { font-weight: 400; font-size: 11px; color: var(--muted); }
+.edt-list a.edt-item { display: block; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; margin-bottom: 6px; color: inherit; text-decoration: none; background: #fff; }
+.edt-list a.edt-item:hover { background: #eef3f9; }
+.edt-st { font-size: 11px; padding: 0 6px; border-radius: 8px; font-weight: 600; }
+.edt-st.done { background: #e3f4e6; color: #1e7b34; }
+.edt-st.run { background: #fff3cd; color: #8a6100; }
+.edt-type { font-size: 11px; color: var(--muted); font-weight: 600; }
+
+/* T-16: 스캐너 모델 열 */
+#scan-peaks .sub { font-size: 11px; color: var(--muted); font-weight: 400; }

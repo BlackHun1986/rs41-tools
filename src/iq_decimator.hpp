@@ -138,8 +138,9 @@ inline Plan make_plan(double in_rate, double target = kTargetOutRate) {
 class Decimator {
 public:
     // shift_hz: 입력 중심 기준 신호의 위치(+면 신호가 중심보다 위). 신호를 0 Hz 로 옮긴다.
-    Decimator(double in_rate, double shift_hz, double target = kTargetOutRate)
+    Decimator(double in_rate, double shift_hz, double target = kTargetOutRate, double passband_hz = kPassbandHz)
         : plan_(make_plan(in_rate, target)), shift_hz_(shift_hz) {
+        const double kPassbandHz = passband_hz;  // 아래 설계식에서 쓰는 통과 대역 (기본 10 kHz)
         const double fs1_out = in_rate / plan_.stage1;
         if (plan_.stage2 > 1) {
             s1_ = std::make_unique<FirDecimator>(

@@ -8,6 +8,7 @@
 #include "rs41_control.hpp"
 #include "rs41_csv.hpp"
 #include "rs41_rx_runtime.hpp"
+#include "rs41_flight.hpp"
 #include "xdata.hpp"
 
 // 열린 페이지마다 /api/stream(SSE) 이 작업 스레드 하나를 최대 10 분 붙잡는다.
@@ -25,6 +26,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -131,6 +133,7 @@ static std::string point_json(const rs41::Telemetry& t) {
       << ",\"batt\":" << json_num(t.batt_v, 2)
       << ",\"aux\":\"" << json_escape(t.aux_data) << "\""
       << ",\"xdata_ids\":\"" << json_escape(t.xdata_ids) << "\""
+      << ",\"xdata_stale\":" << (t.xdata_stale ? "true" : "false")
       << ",\"xdata\":";
     {
         std::ostringstream xd;
@@ -179,6 +182,7 @@ static std::string point_json_lite(const rs41::Telemetry& t) {
       << ",\"sats\":" << json_int(t.sats)
       << ",\"batt\":" << json_num(t.batt_v, 2);
     if (!t.xdata_ids.empty()) o << ",\"xdata_ids\":\"" << json_escape(t.xdata_ids) << "\"";
+    if (t.xdata_stale) o << ",\"xstale\":1";
     bool any = false;
     for (const auto& m : t.eg) any = any || m.has;
     if (any) {
@@ -337,6 +341,7 @@ struct CachedCsv {
     fs::file_time_type mtime{};
     rs41::CsvLoad load;
     bool ok = false;
+    size_t stale_rows = 0;  // 반복(이어 쓴) XDATA 로 표시한 행 수
 };
 
 class Store {
@@ -356,6 +361,8 @@ public:
     static constexpr size_t kLiveMax = 172800;
     static constexpr size_t kLiveTrim = 8640;
 
+    rs41::StaleXdataFilter live_stale;  // 라이브 프레임의 반복 XDATA 표시 (mu 로 보호)
+
     std::map<std::string, std::shared_ptr<const CachedCsv>> cache;  // key = basename
     std::mutex csv_mu;  // HTTP 스레드 여러 개가 같이 쓴다
 
@@ -372,6 +379,7 @@ public:
             t.timestamp == live.back().timestamp) {
             return;
         }
+        live_stale.apply(t);
         live.push_back(std::move(t));
         if (live.size() > kLiveMax) {
             live.erase(live.begin(), live.begin() + static_cast<std::ptrdiff_t>(kLiveTrim));
@@ -410,6 +418,7 @@ public:
         std::lock_guard<std::mutex> g(mu);
         if (!live.empty()) return 0;
         live = std::move(rows);
+        live_stale.prime(live);
         live_dirty = true;
         return live.size();
     }
@@ -500,6 +509,12 @@ public:
         try {
             auto c = std::make_shared<CachedCsv>();
             c->load = rs41::load_radiosonde_csv(path);
+            {
+                // 옛 수신기가 이어 쓴 반복 XDATA 는 화면에서 뺀다 (파일은 건드리지 않음).
+                rs41::StaleXdataFilter f;
+                for (auto& r : c->load.rows) f.apply(r);
+                c->stale_rows = f.stale_rows;
+            }
             c->mtime = mt;
             c->ok = true;
             cache[basename] = c;
@@ -517,6 +532,7 @@ public:
         int frames = 0;
         std::string start;
         std::string end;
+        std::string type;
         fs::file_time_type mtime{};
     };
 
@@ -542,6 +558,7 @@ public:
                 // 그래서 시작/끝은 시각을 읽을 수 있는 첫/마지막 행으로 정한다.
                 for (const auto& r : rows) {
                     if (f.serial.empty()) f.serial = strip_nul(r.serial);
+                    if (f.type.empty() && !r.type.empty()) f.type = strip_nul(r.type);
                     if (f.start.empty() && rs41::parse_iso_unix(r.timestamp)) f.start = strip_nul(r.timestamp);
                     if (!f.start.empty() && !f.serial.empty()) break;
                 }
@@ -663,6 +680,128 @@ static void udp_listen_loop(int port, Store& store, Logger& log) {
 }
 #endif
 
+
+// ---------------- 비행 자동 감지 → EDT 파일 (T-15) ----------------
+// CSV 가 바뀔 때마다 비행을 다시 찾아 output_dir 에 <serial>_<발사UTC>.edt 를 쓴다 (내용이 같으면 건드리지 않음).
+// 데이터 CSV 는 읽기만 한다.
+class EdtWorker {
+public:
+    EdtWorker(Store& st, const rs41flight::Config& cfg, Logger& log) : store_(st), cfg_(cfg), log_(log) {}
+
+    void run_once() {
+        std::error_code ec;
+        const fs::path dir(store_.output_dir);
+        if (!fs::is_directory(dir, ec)) return;
+        for (const auto& ent : fs::directory_iterator(dir, ec)) {
+            if (ec || !ent.is_regular_file()) continue;
+            const auto name = ent.path().filename().string();
+            if (rs41::to_lower(ent.path().extension().string()) != ".csv") continue;
+            const auto mt = ent.last_write_time(ec);
+            auto it = seen_.find(name);
+            if (it != seen_.end() && it->second == mt) continue;
+            const auto c = store_.get_csv(name);
+            if (!c) continue;
+            seen_[name] = mt;
+            const auto& rows = c->load.rows;
+            for (const auto& f : rs41flight::detect_flights(rows, cfg_)) {
+                const std::string fname = rs41flight::edt_filename(rows, f);
+                const std::string text = rs41flight::edt_text(rows, f, cfg_);
+                write_if_changed(dir / fname, text, f.complete);
+            }
+        }
+    }
+
+private:
+    void write_if_changed(const fs::path& path, const std::string& text, bool complete) {
+        {
+            std::ifstream in(path, std::ios::binary);
+            if (in) {
+                std::ostringstream ss;
+                ss << in.rdbuf();
+                if (ss.str() == text) return;
+            }
+        }
+        const fs::path tmp = path.parent_path() / ("." + path.filename().string() + ".tmp");
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                if (!warned_) log_.warn("EDT 파일을 쓸 수 없습니다 (권한?): " + path.string());
+                warned_ = true;
+                return;
+            }
+            out << text;
+        }
+        std::error_code ec;
+        fs::rename(tmp, path, ec);
+        if (ec) {
+            log_.warn("EDT 파일 이름 바꾸기 실패: " + ec.message());
+            fs::remove(tmp, ec);
+            return;
+        }
+        if (!logged_.count(path.filename().string()) || complete) {
+            log_.info("EDT " + std::string(complete ? "완료" : "기록 중") + ": " + path.filename().string());
+            logged_.insert(path.filename().string());
+        }
+    }
+
+    Store& store_;
+    rs41flight::Config cfg_;
+    Logger& log_;
+    std::map<std::string, fs::file_time_type> seen_;
+    std::set<std::string> logged_;
+    bool warned_ = false;
+};
+
+// output_dir 의 .edt 목록 (머리말 "이름<탭>값" 에서 정보를 읽는다).
+static std::string edt_list_json(const std::string& output_dir) {
+    struct E { std::string file, serial, type, launch, end, status, records, maxh; long long size = 0; };
+    std::vector<E> list;
+    std::error_code ec;
+    if (fs::is_directory(output_dir, ec)) {
+        for (const auto& ent : fs::directory_iterator(output_dir, ec)) {
+            if (ec || !ent.is_regular_file()) continue;
+            if (rs41::to_lower(ent.path().extension().string()) != ".edt") continue;
+            E e;
+            e.file = ent.path().filename().string();
+            e.size = static_cast<long long>(ent.file_size(ec));
+            std::ifstream in(ent.path());
+            std::string line;
+            int n = 0;
+            while (std::getline(in, line) && n++ < 40) {
+                if (rs41::trim(line).empty()) break;
+                std::string k, v;
+                const auto p = line.find_first_of("\t,;");
+                if (p == std::string::npos) continue;
+                k = line.substr(0, p);
+                v = rs41::trim(line.substr(p + 1));
+                if (k == "Sonde serial number") e.serial = v;
+                else if (k == "Sonde type") e.type = v;
+                else if (k == "Launch time (UTC)") e.launch = v;
+                else if (k == "End time (UTC)") e.end = v;
+                else if (k == "Status") e.status = v.compare(0, 8, "complete") == 0 ? "complete" : "in_progress";
+                else if (k == "Records") e.records = v;
+                else if (k == "Max height") e.maxh = v.substr(0, v.find(' '));
+            }
+            list.push_back(std::move(e));
+        }
+    }
+    std::sort(list.begin(), list.end(), [](const E& a, const E& b) { return a.launch > b.launch; });
+    std::ostringstream o;
+    o << "{\"ok\":true,\"edt\":[";
+    for (size_t i = 0; i < list.size(); ++i) {
+        const auto& e = list[i];
+        if (i) o << ",";
+        o << "{\"file\":\"" << json_escape(e.file) << "\",\"serial\":\"" << json_escape(e.serial)
+          << "\",\"type\":\"" << json_escape(e.type) << "\",\"launch\":\"" << json_escape(e.launch)
+          << "\",\"end\":\"" << json_escape(e.end) << "\",\"status\":\"" << json_escape(e.status)
+          << "\",\"records\":" << (e.records.empty() ? "null" : json_escape(e.records))
+          << ",\"max_height_m\":" << (e.maxh.empty() ? "null" : json_escape(e.maxh))
+          << ",\"size\":" << e.size << "}";
+    }
+    o << "]}";
+    return o.str();
+}
+
 static void print_usage(const char* argv0) {
     std::cout
         << "사용법: " << argv0 << " [옵션]\n"
@@ -678,6 +817,9 @@ static void print_usage(const char* argv0) {
         << "  --web-root DIR       정적 파일 경로 (index.html, style.css, app.js)\n"
         << "  --udp-listen PORT    수신기가 보내는 JSON UDP 를 이 포트에서 수신 (0 이면 끔)\n"
         << "  --control-dir DIR    수신 데몬과 스캔/주파수 변경 요청을 주고받는 디렉터리 (기본: <output-dir>/ctl)\n"
+        << "  --flight-frames N    비행 감지 연속 상승/하강 프레임 수 (설정 flight_detect_frames, 기본 10)\n"
+        << "  --edt-interval S     EDT 갱신 주기 초 (기본 30)\n"
+        << "  --no-edt             비행 감지/EDT 끔 (설정 edt_enabled=0)\n"
         << "  --log-file FILE\n"
         << "  -h, --help\n";
 }
@@ -687,6 +829,10 @@ int main(int argc, char** argv) {
     rs41rx::install_stop_handler();
 
     std::string config, output_dir, bind = "0.0.0.0", web_root, log_file, control_dir;
+    rs41flight::Config flight_cfg;
+    bool edt_enabled = true;
+    int flight_frames_cli = 0, edt_interval_s = 30;
+    bool no_edt_cli = false;
     int port = 8080;
     int udp_listen = 50000;
     bool udp_listen_set = false;
@@ -720,6 +866,12 @@ int main(int argc, char** argv) {
             log_file = need("--log-file");
         } else if (a == "--control-dir") {
             control_dir = need("--control-dir");
+        } else if (a == "--flight-frames") {
+            flight_frames_cli = std::stoi(need("--flight-frames"));
+        } else if (a == "--edt-interval") {
+            edt_interval_s = std::stoi(need("--edt-interval"));
+        } else if (a == "--no-edt") {
+            no_edt_cli = true;
         } else {
             std::cerr << "알 수 없는 옵션: " << a << "\n";
             print_usage(argv[0]);
@@ -753,6 +905,10 @@ int main(int argc, char** argv) {
                 if (web_root.empty()) web_root = v;
             } else if ((k == "udp_listen_port" || k == "udp-listen-port") && !udp_listen_set) {
                 udp_listen = std::stoi(v);
+            } else if (k == "edt_enabled" || k == "edt-enabled") {
+                edt_enabled = !(v == "0" || rs41::to_lower(v) == "false" || rs41::to_lower(v) == "no");
+            } else {
+                rs41flight::apply_config_key(flight_cfg, k, v);
             }
         }
         // CLI 재적용
@@ -814,6 +970,27 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    if (flight_frames_cli > 0) flight_cfg.n_frames = flight_frames_cli;
+    if (no_edt_cli) edt_enabled = false;
+    std::atomic<bool> edt_stop{false};
+    std::thread edt_thr;
+    if (edt_enabled) {
+        log.info("비행 감지/EDT: 연속 " + std::to_string(flight_cfg.n_frames) + " 프레임 상승=시작, 하강=끝 (" +
+                 (flight_cfg.end_at_peak ? "최고점에서 끝" : "감지 시점에서 끝") + ")");
+        edt_thr = std::thread([&] {
+            EdtWorker w(store, flight_cfg, log);
+            while (!edt_stop) {
+                try { w.run_once(); } catch (const std::exception& e) { log.warn(std::string("EDT 오류: ") + e.what()); }
+                for (int i = 0; i < edt_interval_s * 10 && !edt_stop; ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        });
+    }
+    auto stop_edt = [&] {
+        edt_stop = true;
+        if (edt_thr.joinable()) edt_thr.join();
+    };
+
     httplib::Server svr;
     svr.set_keep_alive_max_count(20);
     svr.set_read_timeout(5, 0);
@@ -872,7 +1049,7 @@ int main(int argc, char** argv) {
             o << "{\"file\":\"" << json_escape(f.file) << "\",\"serial\":\""
               << json_escape(f.serial) << "\",\"date\":\"" << json_escape(f.date)
               << "\",\"frames\":" << f.frames << ",\"start\":\"" << json_escape(f.start)
-              << "\",\"end\":\"" << json_escape(f.end) << "\"}";
+              << "\",\"end\":\"" << json_escape(f.end) << "\",\"type\":\"" << json_escape(f.type) << "\"}";
         }
         o << "]}";
         res.set_content(o.str(), "application/json; charset=utf-8");
@@ -937,7 +1114,14 @@ int main(int argc, char** argv) {
                                                 rows.size()), kJson);
             return;
         }
-        res.set_content(flight_payload(file, rows, "csv", false, lite, cursor_json(0, 0, rows.size())), kJson);
+        res.set_content(flight_payload(file, rows, "csv", false, lite,
+                                       cursor_json(0, 0, rows.size()) + ",\"xdata_stale_rows\":" +
+                                           std::to_string(c->stale_rows)),
+                        kJson);
+    });
+
+    svr.Get("/api/edt", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content(edt_list_json(store.output_dir), "application/json; charset=utf-8");
     });
 
     svr.Get("/api/download", [&](const httplib::Request& req, httplib::Response& res) {
@@ -957,7 +1141,8 @@ int main(int argc, char** argv) {
         ss << in.rdbuf();
         res.set_header("Content-Disposition",
                        "attachment; filename=\"" + fs::path(path).filename().string() + "\"");
-        res.set_content(ss.str(), "text/csv; charset=utf-8");
+        const std::string ext = rs41::to_lower(fs::path(path).extension().string());
+        res.set_content(ss.str(), ext == ".csv" ? "text/csv; charset=utf-8" : "text/plain; charset=utf-8");
     });
 
 
@@ -1012,6 +1197,7 @@ int main(int argc, char** argv) {
           << ",\"stale\":" << (stale ? "true" : "false")
           << ",\"status\":" << json_or_null(rs41ctl::read_file(ctl.scan_status()))
           << ",\"rx\":" << json_or_null(rs41ctl::read_file(ctl.rx_json()))
+          << ",\"ident\":" << json_or_null(rs41ctl::read_file(ctl.scan_ident()))
           << ",\"result_epoch\":" << epoch
           << ",\"result\":" << ((epoch && (!req.has_param("since") || epoch > since)) ? json_or_null(result) : std::string("null"))
           << "}";
@@ -1033,6 +1219,8 @@ int main(int argc, char** argv) {
             if (g < 0 || g > 21) { reply(res, 400, "{\"ok\":false,\"msg\":\"gain 은 0..21 정수여야 합니다\"}"); return; }
             gain_line = "gain=" + std::to_string(g) + "\n";
         }
+        // T-16: 1회 스캔은 피크별 모델 판별도 요청 (연속 스캔은 수신을 덜 끊도록 판별 생략)
+        if (req.has_param("identify") && req.get_param_value("identify") == "1") gain_line += "identify=1\n";
         if (rs41ctl::exists(ctl.scan_req()) && rs41ctl::age_seconds(ctl.scan_req()) <= kReqStaleS) {
             reply(res, 200, "{\"ok\":true,\"already\":true}");
             return;
@@ -1057,13 +1245,19 @@ int main(int argc, char** argv) {
             return;
         }
         f = std::round(f * 1000.0) / 1000.0;
+        std::string model_line;
+        if (req.has_param("model")) {
+            const sonde::Model* md = sonde::find(req.get_param_value("model"));
+            if (!md) { reply(res, 400, "{\"ok\":false,\"msg\":\"model 은 rs41|m10|m20|imet54|imet4\"}"); return; }
+            model_line = std::string("model=") + md->key + "\n";
+        }
         const std::string id = rs41ctl::new_request_id();
         rs41ctl::remove_file(ctl.tune_res());
-        if (!rs41ctl::write_atomic(ctl.tune_req(), "id=" + id + "\nfreq_mhz=" + rs41ctl::fmt_freq(f) + "\n")) {
+        if (!rs41ctl::write_atomic(ctl.tune_req(), "id=" + id + "\nfreq_mhz=" + rs41ctl::fmt_freq(f) + "\n" + model_line)) {
             reply(res, 500, "{\"ok\":false,\"msg\":\"요청 파일을 쓸 수 없습니다\"}");
             return;
         }
-        log.info("주파수 변경 요청 " + rs41ctl::fmt_freq(f) + " MHz (id=" + id + ")");
+        log.info("주파수 변경 요청 " + rs41ctl::fmt_freq(f) + " MHz " + rs41::trim(model_line) + " (id=" + id + ")");
         // 수신 데몬이 현재 세션을 멈추고 처리할 때까지 최대 ~10 초 기다린다.
         for (int i = 0; i < 100 && !g_stop; ++i) {
             const std::string txt = rs41ctl::read_file(ctl.tune_res());
@@ -1115,6 +1309,7 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
         if (udp_thr.joinable()) udp_thr.join();
 #endif
+        stop_edt();
         return 1;
     }
     g_stop = true;
@@ -1122,5 +1317,6 @@ int main(int argc, char** argv) {
 #ifndef _WIN32
     if (udp_thr.joinable()) udp_thr.join();
 #endif
+    stop_edt();
     return 0;
 }

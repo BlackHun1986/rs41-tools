@@ -77,6 +77,9 @@
 
   // 그리기 전용 축소: 데이터는 전부 두고, 연속한 점 묶음마다 x/y 최소·최대 점만 순서대로 남긴다.
   // 시간 그래프는 픽셀당 최소/최대, 고도 프로파일은 외곽선이 그대로 보인다.
+  // 시간 축 그래프: 이보다 긴(초) 빈틈은 끊어서 그린다.
+  const GAP_SEC = 30;
+
   function decimate(pts, maxN) {
     const n = pts.length;
     if (n <= maxN) return pts;
@@ -100,6 +103,33 @@
   }
 
   function isMobileView() { return !!(window.RS41View && window.RS41View.isMobile()); }
+
+  // 시간 축 그래프에서 gapX(초)보다 긴 빈틈은 선으로 잇지 않는다 (EG 가 멈추면 평평한 선 대신 끊김).
+  function splitGaps(pts, gapX) {
+    if (!(gapX > 0) || pts.length < 2) return [pts];
+    const out = [];
+    let cur = [pts[0]];
+    for (let i = 1; i < pts.length; i++) {
+      if (pts[i].x - pts[i - 1].x > gapX) { out.push(cur); cur = []; }
+      cur.push(pts[i]);
+    }
+    out.push(cur);
+    return out;
+  }
+
+  function strokeSeries(ctx, pts, maxDraw, sx, sy, gapX) {
+    const segs = splitGaps(pts, gapX);
+    const total = pts.length || 1;
+    ctx.beginPath();
+    segs.forEach(seg => {
+      if (!seg.length) return;
+      const budget = Math.max(2, Math.floor(maxDraw * seg.length / total));
+      const d = seg.length > budget ? decimate(seg, budget) : seg;
+      d.forEach((p, i) => { if (i === 0) ctx.moveTo(sx(p.x), sy(p.y)); else ctx.lineTo(sx(p.x), sy(p.y)); });
+      if (d.length === 1) ctx.lineTo(sx(d[0].x) + 1.5, sy(d[0].y));  // 외톨이 점도 보이게
+    });
+    ctx.stroke();
+  }
 
   function drawChart(canvas, series, opts) {
     // 모바일 화면에서 접어 둔(display:none) 그래프는 그리지 않는다. 보일 때 다시 그린다.
@@ -180,14 +210,13 @@
     const colors = opts && opts.colors ? opts.colors : ["#1f4e8c", "#d35400"];
     // 작은 화면(모바일 화면)에서는 더 성기게 그린다. 데이터는 그대로 둔다.
     const maxDraw = isMobileView() ? Math.max(200, Math.floor(iw * 2)) : Math.max(400, Math.floor(iw * 4));
+    const gapX = opts && opts.gapX != null ? opts.gapX : (opts && opts.xTime ? GAP_SEC : 0);
     if (overlay) {
       groupsIn.forEach((g) => {
         if (!g.pts.length) return;
-        ctx.beginPath();
         ctx.strokeStyle = g.color || colors[0];
         ctx.lineWidth = 2;
-        decimate(g.pts, maxDraw).forEach((p, i) => { if (i === 0) ctx.moveTo(sx(p.x), sy(p.y)); else ctx.lineTo(sx(p.x), sy(p.y)); });
-        ctx.stroke();
+        strokeSeries(ctx, g.pts, maxDraw, sx, sy, gapX);
       });
       if (opts && opts.legend) {
         let lx = pad.l + 8, ly = pad.t + 12;
@@ -207,11 +236,9 @@
       const groups = opts && opts.split ? [pts.filter(p => !p.down), pts.filter(p => p.down)] : [pts];
       groups.forEach((g, gi) => {
         if (!g.length) return;
-        ctx.beginPath();
         ctx.strokeStyle = colors[gi] || colors[0];
         ctx.lineWidth = 2;
-        decimate(g, maxDraw).forEach((p, i) => { if (i === 0) ctx.moveTo(sx(p.x), sy(p.y)); else ctx.lineTo(sx(p.x), sy(p.y)); });
-        ctx.stroke();
+        strokeSeries(ctx, g, maxDraw, sx, sy, gapX);
       });
     }
     ctx.fillStyle = "#333";
@@ -366,6 +393,14 @@
 
   // 모듈 탭/카드는 그 번호가 최소 몇 프레임 이상 들어왔을 때만 보인다 (잡음 한두 프레임으로 생기지 않게).
   const EG_MIN_FRAMES = 5;
+  // 서버가 반복(이어 쓴) XDATA 로 표시한 행 (T-14). 그 행의 EG 값은 이미 빠져 있다.
+  function isStale(p) { return !!(p && (p.xstale || p.xdata_stale)); }
+  function staleCount(data) {
+    const pts = (data && data.points) || [];
+    let n = 0;
+    for (let i = 0; i < pts.length; i++) if (isStale(pts[i])) n++;
+    return n;
+  }
   function moduleHasData(data, idx) {
     const pts = (data && data.points) || [];
     const need = Math.min(EG_MIN_FRAMES, Math.max(1, pts.length));
@@ -389,6 +424,8 @@
     const daisy = (last.daisy_index != null) ? last.daisy_index : idx;
     let html = '<h2 class="eg-head">EG 모듈 ' + idx + '</h2>';
     html += '<div class="eg-sub">XDATA 기기 0x4C · 데이지체인 번호 ' + daisy + (last.count != null ? ' · 카운트 ' + last.count : "") + '</div>';
+    const nStale = staleCount(data);
+    if (nStale) html += '<div class="eg-sub xstale-note">반복 패킷 ' + nStale + '행 제외 (같은 헥스·카운트가 그대로 이어진 기록 — EG 가 실제로 멈춘 구간은 그래프가 끊깁니다)</div>';
     html += '<div class="status-grid">';
     EG_FIELDS.forEach(f => {
       const cls = f.prominent ? "stat stat-highlight" : "stat";
@@ -600,7 +637,8 @@
       '<tr' + (p.gps_valid === false ? ' class="nogps"' : '') + "><td>" + escapeHtml(p.timestamp || "") + "</td><td>" + (p.frame != null ? p.frame : "") +
       "</td><td>" + (p.gps_valid === false ? "없음" : "정상") +
       "</td><td>" + fmt(p.alt, 1) + "</td><td>" + fmt(p.temp, 1) + "</td><td>" + fmt(p.humidity, 1) +
-      "</td><td>" + fmt(p.pressure, 1) + "</td><td>" + fmt(p.batt, 1) + "</td><td>" + escapeHtml(p.xdata_ids || "") + "</td></tr>"
+      "</td><td>" + fmt(p.pressure, 1) + "</td><td>" + fmt(p.batt, 1) + "</td><td>" + escapeHtml(p.xdata_ids || "") +
+      (isStale(p) ? ' <span class="xstale" title="직전과 똑같은 EG 패킷(옛 수신기가 이어 쓴 값)이라 그래프에서 뺐습니다">반복·제외</span>' : "") + "</td></tr>"
     ).join("");
 
     const dl = $("#dl");
@@ -701,7 +739,7 @@
       "<li><button data-file=\"" + escapeHtml(f.file) + "\" class=\"" +
       (state.current === f.file ? "active" : "") + "\"><div class=\"name\">" +
       escapeHtml(f.serial || f.file) + "</div><div class=\"meta\">" +
-      escapeHtml((f.date || "") + "  ·  " + (f.frames || 0) + " 프레임") +
+      escapeHtml((f.date || "") + "  ·  " + (f.frames || 0) + " 프레임" + (f.type && f.type.indexOf("RS41") !== 0 ? "  ·  " + f.type : "")) +
       "</div></button></li>").join("");
     ul.querySelectorAll("button").forEach(b => {
       b.onclick = () => { state.current = b.getAttribute("data-file"); loadFlight(state.current); };
@@ -793,7 +831,30 @@
   async function refreshList() {
     const data = await getJson("/api/flights");
     renderFlights(data.flights || []);
+    refreshEdt().catch(() => {});
     return data;
+  }
+
+  // T-15: 자동 감지된 비행의 EDT 파일 목록 (인증 프록시를 거친 같은 출처 /api/download 로 받는다)
+  async function refreshEdt() {
+    const ul = $("#edts");
+    if (!ul) return;
+    const d = await getJson("/api/edt");
+    const list = d.edt || [];
+    if (!list.length) {
+      ul.innerHTML = '<li class="empty">아직 감지된 비행이 없습니다 (GPS 고도가 연속으로 오르면 자동으로 만듭니다).</li>';
+      return;
+    }
+    ul.innerHTML = list.map(e => {
+      const st = e.status === "complete" ? "완료" : "기록 중";
+      const h = e.max_height_m != null ? " · 최고 " + Math.round(e.max_height_m) + " m" : "";
+      return '<li><a class="edt-item" href="/api/download?file=' + encodeURIComponent(e.file) + '" download="' +
+        escapeHtml(e.file) + '"><div class="name">' + escapeHtml(e.serial || e.file) +
+        (e.type ? ' <span class="edt-type">' + escapeHtml(e.type) + '</span>' : "") +
+        ' <span class="edt-st ' + (e.status === "complete" ? "done" : "run") + '">' + st + '</span></div>' +
+        '<div class="meta">' + escapeHtml((e.launch || "") + " UTC 발사" + h + " · " + (e.records != null ? e.records : "?") + " 행") +
+        '</div><div class="meta">' + escapeHtml(e.file) + ' ⬇</div></a></li>';
+    }).join("");
   }
 
   async function boot() {

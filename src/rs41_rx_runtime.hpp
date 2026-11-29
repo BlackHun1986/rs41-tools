@@ -7,6 +7,7 @@
 #include "iq_decimator.hpp"
 #include "rs41_common.hpp"
 #include "rs41_nogps.hpp"
+#include "sonde_models.hpp"
 #include "xdata.hpp"
 
 #include <atomic>
@@ -310,7 +311,24 @@ struct Options {
     double spectrum_capture_s = 0.5;       // 중심 주파수당 캡처 시간
     double spectrum_threshold_db = 8.0;    // 잡음 바닥 위 이 값 이상이면 신호로 표시
     std::string spectrum_tool = "rs41_scan";
+    double spectrum_identify_s = 2.5;      // 1회 스캔 때 모델 판별용 캡처 길이(초). 0 이면 판별 안 함
+
+    // --- 존데 모델 (T-16). 기본 rs41: 기존 rs41mod 파이프라인 그대로 ---
+    std::string model = "rs41";            // rs41 | m10 | m20 | imet54 | imet4
+    std::string decoder_m10 = "m10mod";
+    std::string decoder_m20 = "m20mod";
+    std::string decoder_imet54 = "imet54mod";
+    std::string decoder_imet4 = "imet4iq";
 };
+
+// 모델별 디코더 실행 파일
+inline std::string decoder_for_model(const Options& opt, const std::string& model) {
+    if (model == "m10") return opt.decoder_m10;
+    if (model == "m20") return opt.decoder_m20;
+    if (model == "imet54") return opt.decoder_imet54;
+    if (model == "imet4") return opt.decoder_imet4;
+    return opt.decoder;
+}
 
 // Airspy 설정 검증. 문제가 있으면 한국어 메시지를 err 로 돌려준다.
 inline bool validate_sdr_options(const Options& opt, std::string& err) {
@@ -448,6 +466,22 @@ inline std::string build_pipeline(const Options& opt, bool sox_available, std::s
                           " --in-format s16 --center-mhz " + rs41::fmt_num(opt.freq_mhz, 6) +
                           " --ppm " + std::to_string(opt.ppm) + " -- " + quote_arg(opt.airspy_rx);
         for (const auto& x : airspy_rx_args(opt)) cmd += " " + quote_arg(x);
+        const sonde::Model* md = sonde::find(opt.model);
+        if (md && std::string(md->key) != "rs41") {
+            // 다른 모델 (M10/M20/iMet): 같은 airspy_rx → rs41_iqdec, 출력율/대역만 모델에 맞춘다.
+            const long msr = rs41iq::make_plan(opt.airspy_rate, md->out_rate).out_rate_int();
+            mode_note = std::string("Airspy IQ 파이프라인 [") + md->label + "] (airspy_rx → rs41_iqdec " +
+                        std::to_string(msr) + " S/s → " + decoder_for_model(opt, md->key) + ")";
+            std::string c2 = quote_arg(opt.iqdec) + " --in-rate " + std::to_string(opt.airspy_rate) +
+                             " --in-format s16 --out-rate " + std::to_string(static_cast<long>(md->out_rate)) +
+                             " --passband " + std::to_string(static_cast<long>(md->passband_hz)) +
+                             " --center-mhz " + rs41::fmt_num(opt.freq_mhz, 6) +
+                             " --ppm " + std::to_string(opt.ppm) + " -- " + quote_arg(opt.airspy_rx);
+            for (const auto& x : airspy_rx_args(opt)) c2 += " " + quote_arg(x);
+            if (!opt.raw_iq.empty()) c2 += " | tee " + quote_arg(opt.raw_iq);
+            c2 += " | " + quote_arg(decoder_for_model(opt, md->key)) + " " + md->args + " - " + std::to_string(msr) + " 32";
+            return c2;
+        }
         if (!opt.raw_iq.empty()) cmd += " | tee " + quote_arg(opt.raw_iq);
         cmd += " | " + quote_arg(opt.decoder) + " " + decoder_args(opt) + " --IQ 0.0 --lpIQ - " +
                std::to_string(sr) + " 32";
@@ -563,6 +597,22 @@ inline bool apply_config_kv(Options& opt, const std::string& key0, const std::st
         opt.spectrum_tool = val;
         return true;
     }
+    if (key == "spectrum_identify_s") {
+        opt.spectrum_identify_s = std::stod(val);
+        return true;
+    }
+    if (key == "model") {
+        if (!sonde::find(val)) {
+            err = "model 은 rs41 | m10 | m20 | imet54 | imet4 중 하나여야 합니다: " + val;
+            return false;
+        }
+        opt.model = sonde::find(val)->key;
+        return true;
+    }
+    if (key == "decoder_m10") { opt.decoder_m10 = val; return true; }
+    if (key == "decoder_m20") { opt.decoder_m20 = val; return true; }
+    if (key == "decoder_imet54") { opt.decoder_imet54 = val; return true; }
+    if (key == "decoder_imet4") { opt.decoder_imet4 = val; return true; }
     if (key == "airspy_rx" || key == "airspy-rx") {
         opt.airspy_rx = val;
         return true;
@@ -674,6 +724,15 @@ inline bool apply_config_kv(Options& opt, const std::string& key0, const std::st
         key == "web_root" || key == "web-root" ||
         key == "udp_listen_port" || key == "udp-listen-port") {
         return true;
+    }
+    // 비행 감지 / EDT (rs41_web 이 처리): flight_detect_frames, flight_end, flight_gap_s, edt_*
+    {
+        std::string k2 = key;
+        for (auto& ch : k2) if (ch == '-') ch = '_';
+        if (k2 == "flight_detect_frames" || k2 == "flight_end" || k2 == "flight_gap_s" ||
+            k2 == "edt_enabled" || k2 == "edt_columns" || k2 == "edt_missing" || k2 == "edt_separator") {
+            return true;
+        }
     }
     err = "알 수 없는 설정 키: " + key;
     return false;
@@ -1146,9 +1205,48 @@ struct FrameHandlers {
     int decoded_nogps = 0;
     int ignored = 0;
     // 같은 존데에서 직전 프레임의 PTU/위성 (JSON 이 한두 프레임 생략해도 CSV/웹에 남긴다).
+    // XDATA(aux/EG)는 여기 담지도, 이어 쓰지도 않는다 (T-14: 오래된 EG 값이 계속 기록되던 원인).
     rs41::Telemetry last_keep;
     std::chrono::steady_clock::time_point last_keep_at{};
+    std::string model = "rs41";  // T-16: rs41 이 아니면 JSON 을 normalize_other_model 로 다듬는다
 };
+
+// M10/M20/iMet JSON 을 RS41 CSV 와 같은 꼴로 맞춘다.
+//  - 날짜 없는 datetime ("HH:MM:SS(.s)Z", iMet) → 오늘(UTC) 날짜를 붙임 (자정 직후면 어제)
+//  - freq 가 없으면 수신 주파수
+//  - iMet-4 는 시리얼을 보내지 않음 ("iMet") → IMET4-<kHz> 로 주파수별 구분
+//  - type 이 비면 모델 이름
+inline void normalize_other_model(rs41::Telemetry& t, const std::string& model, double rx_freq_mhz) {
+    const sonde::Model* md = sonde::find(model);
+    if (!rs41::valid_freq_mhz(t.freq_mhz) && rs41::valid_freq_mhz(rx_freq_mhz)) t.freq_mhz = rx_freq_mhz;
+    if (t.type.empty() && md) t.type = md->label;
+    const std::string& ts = t.timestamp;
+    const bool time_only = ts.size() >= 8 && ts.size() <= 13 && ts[2] == ':' && ts[5] == ':';
+    if (time_only) {
+        const std::time_t now = std::time(nullptr);
+        std::tm tm{};
+        gmtime_r(&now, &tm);
+        const int sec_now = tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec;
+        const int sec_ts = std::atoi(ts.substr(0, 2).c_str()) * 3600 + std::atoi(ts.substr(3, 2).c_str()) * 60 +
+                           std::atoi(ts.substr(6, 2).c_str());
+        std::time_t day = now;
+        if (sec_ts - sec_now > 6 * 3600) day -= 86400;  // 23:59 프레임을 00:01 에 받음
+        gmtime_r(&day, &tm);
+        char d[16];
+        std::strftime(d, sizeof d, "%Y-%m-%d", &tm);
+        std::string tpart = ts;
+        if (!tpart.empty() && tpart.back() == 'Z') tpart.pop_back();
+        if (tpart.size() == 8) tpart += ".000";
+        t.timestamp = std::string(d) + "T" + tpart + "Z";
+    }
+    if (!rs41::parse_iso_unix(t.timestamp)) t.timestamp = rs41::utc_now_iso();
+    if (model == "imet4" && (t.serial.empty() || t.serial == "iMet")) {
+        char b[32];
+        std::snprintf(b, sizeof b, "IMET4-%ld", std::lround((rs41::valid_freq_mhz(t.freq_mhz) ? t.freq_mhz : rx_freq_mhz) * 1000.0));
+        t.serial = b;
+    }
+    for (auto& ch : t.serial) if (ch == ' ' || ch == '/' || ch == '\\') ch = '-';
+}
 
 // 프레임 한 개를 로그/CSV/UDP 로 내보낸다. json_line 이 비어 있으면 GPS 없는 프레임으로 보고 JSON 을 만든다.
 inline void emit_frame(rs41::Telemetry& tel, const std::string& json_line, FrameHandlers& h) {
@@ -1157,13 +1255,13 @@ inline void emit_frame(rs41::Telemetry& tel, const std::string& json_line, Frame
     if (!tel.serial.empty() && tel.serial == h.last_keep.serial) {
         const auto age = std::chrono::duration_cast<std::chrono::seconds>(
                              std::chrono::steady_clock::now() - h.last_keep_at).count();
-        if (age >= 0 && age < 180) rs41::fill_missing_telemetry(tel, h.last_keep);
+        if (age >= 0 && age < 180) rs41::fill_missing_telemetry(tel, h.last_keep, /*with_xdata=*/false);
     }
     rs41::fill_xdata_fields(tel);
     if (!tel.serial.empty()) {
         if (tel.serial != h.last_keep.serial) h.last_keep = rs41::Telemetry{};
         h.last_keep.serial = tel.serial;
-        rs41::fill_missing_telemetry(h.last_keep, tel);
+        rs41::fill_missing_telemetry(h.last_keep, tel, /*with_xdata=*/false);
         // 방금 받은 유효 값은 항상 최신으로 덮는다.
         if (rs41::valid_temp(tel.temp)) h.last_keep.temp = tel.temp;
         if (rs41::valid_humidity(tel.humidity)) h.last_keep.humidity = tel.humidity;
@@ -1211,6 +1309,7 @@ inline bool handle_decoder_line(const std::string& raw, FrameHandlers& h) {
         }
         // -vv 가 내는 프레임/덤프 줄은 저널에 남기지 않는다 (초당 여러 줄).
         if (rs41::is_frame_text_line(tline)) return false;
+        if (h.model != "rs41") return false;  // M10/M20/iMet -v 텍스트 프레임 줄도 남기지 않는다
         if (h.log) h.log->info(tline);
         else std::cerr << tline << "\n";
         return false;
@@ -1219,6 +1318,11 @@ inline bool handle_decoder_line(const std::string& raw, FrameHandlers& h) {
     if (!rs41::telemetry_from_rs41mod_json(tline, tel)) {
         ++h.ignored;
         return false;
+    }
+    if (h.model != "rs41") {
+        normalize_other_model(tel, h.model, h.tracker.default_freq_mhz);
+        emit_frame(tel, tline, h);
+        return true;
     }
     h.tracker.merge_and_drop(tel);  // JSON 에 없는 PTU/위성은 텍스트 줄에서 채운다
     emit_frame(tel, tline, h);
