@@ -10,8 +10,10 @@
 #include "rs41_rx_runtime.hpp"
 #include "xdata.hpp"
 
+// 열린 페이지마다 /api/stream(SSE) 이 작업 스레드 하나를 최대 10 분 붙잡는다.
+// 4 개면 휴대폰·PC·태블릿을 함께 열었을 때 API 요청이 막히므로 넉넉히 둔다.
 #ifndef CPPHTTPLIB_THREAD_POOL_COUNT
-#define CPPHTTPLIB_THREAD_POOL_COUNT 4
+#define CPPHTTPLIB_THREAD_POOL_COUNT 16
 #endif
 #include "httplib.h"
 
@@ -23,6 +25,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -160,6 +163,54 @@ static std::string point_json(const rs41::Telemetry& t) {
     return o.str();
 }
 
+// 휴대폰용 가벼운 점 JSON (?lite=1). UI 가 쓰는 값만 보낸다: 원시 헥스/aux/평탄 xdata 는 뺀다.
+// eg_modules 는 길이 3 을 유지하고, 신호 없는 모듈은 null.
+static std::string point_json_lite(const rs41::Telemetry& t) {
+    std::ostringstream o;
+    o << "{\"timestamp\":\"" << json_escape(t.timestamp) << "\""
+      << ",\"frame\":" << json_int(t.frame)
+      << ",\"lat\":" << json_num(t.lat, 5)
+      << ",\"lon\":" << json_num(t.lon, 5)
+      << ",\"alt\":" << json_num(t.alt, 1)
+      << ",\"temp\":" << json_num(t.temp, 1)
+      << ",\"humidity\":" << json_num(t.humidity, 1)
+      << ",\"pressure\":" << json_num(t.pressure, 2)
+      << ",\"gps_valid\":" << (t.gps_valid ? "true" : "false")
+      << ",\"sats\":" << json_int(t.sats)
+      << ",\"batt\":" << json_num(t.batt_v, 2);
+    if (!t.xdata_ids.empty()) o << ",\"xdata_ids\":\"" << json_escape(t.xdata_ids) << "\"";
+    bool any = false;
+    for (const auto& m : t.eg) any = any || m.has;
+    if (any) {
+        o << ",\"eg_modules\":[";
+        for (int i = 0; i < rs41::kEgModuleCount; ++i) {
+            const auto& m = t.eg[static_cast<size_t>(i)];
+            if (i) o << ",";
+            if (!m.has) { o << "null"; continue; }
+            o << "{\"has\":true"
+              << ",\"daisy_index\":" << (m.daisy_index >= 0 ? std::to_string(m.daisy_index) : "null")
+              << ",\"count\":" << (m.count >= 0 ? std::to_string(m.count) : "null")
+              << ",\"battery_v\":" << json_num(m.battery_v, 2)
+              << ",\"internal_temp_c\":" << json_num(m.internal_temp_c, 2)
+              << ",\"voltage_v\":" << json_num(m.voltage_v, 6)
+              << ",\"gas_ppb\":" << json_num(m.gas_ppb, 1)
+              << ",\"sensor_temp_c\":" << json_num(m.sensor_temp_c, 2) << "}";
+        }
+        o << "]";
+    }
+    o << "}";
+    return o.str();
+}
+
+static void points_json(std::ostringstream& o, const std::vector<rs41::Telemetry>& rows, size_t from, bool lite) {
+    o << "[";
+    for (size_t i = from; i < rows.size(); ++i) {
+        if (i > from) o << ",";
+        o << (lite ? point_json_lite(rows[i]) : point_json(rows[i]));
+    }
+    o << "]";
+}
+
 static std::string xdata_fields_json(const std::vector<rs41::Telemetry>& rows) {
     const auto series = rs41::collect_decoded_series(rows);
     std::ostringstream o;
@@ -275,6 +326,13 @@ static std::string status_from_rows(const std::vector<rs41::Telemetry>& rows,
     return o.str();
 }
 
+static std::string strip_nul(const std::string& s) {
+    std::string o;
+    o.reserve(s.size());
+    for (char c : s) if (c != '\0') o += c;
+    return rs41::trim(o);
+}
+
 struct CachedCsv {
     fs::file_time_type mtime{};
     rs41::CsvLoad load;
@@ -289,17 +347,36 @@ public:
     std::vector<rs41::Telemetry> live;
     bool live_dirty = false;
     std::mutex mu;
+    // 증분 조회(/api/flight?since=N) 용. 프레임 번호는 버퍼 시작부터의 누적 순번(base + 인덱스).
+    // epoch 는 프로세스 시작 시각(ms)에서 시작해 버퍼를 비울 때마다 바뀐다 → 클라이언트가 전체 재로딩한다.
+    uint64_t live_epoch = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::system_clock::now().time_since_epoch()).count());
+    size_t live_base = 0;
+    // 1 초 1 프레임 기준 약 2 일. 넘으면 가장 오래된 5% 를 버린다 (CSV 에는 남는다).
+    static constexpr size_t kLiveMax = 172800;
+    static constexpr size_t kLiveTrim = 8640;
 
-    std::map<std::string, CachedCsv> cache;  // key = basename
+    std::map<std::string, std::shared_ptr<const CachedCsv>> cache;  // key = basename
+    std::mutex csv_mu;  // HTTP 스레드 여러 개가 같이 쓴다
 
     void push_live(rs41::Telemetry t) {
         std::lock_guard<std::mutex> g(mu);
         if (!live.empty() && !t.serial.empty() && !live.back().serial.empty() &&
             t.serial != live.back().serial) {
             live.clear();
+            live_base = 0;
+            ++live_epoch;
+        }
+        // CSV 로 미리 채운 뒤 같은 프레임이 UDP 로 한 번 더 올 수 있다.
+        if (!live.empty() && t.frame >= 0 && t.frame == live.back().frame && t.serial == live.back().serial &&
+            t.timestamp == live.back().timestamp) {
+            return;
         }
         live.push_back(std::move(t));
-        if (live.size() > 20000) live.erase(live.begin(), live.begin() + 2000);
+        if (live.size() > kLiveMax) {
+            live.erase(live.begin(), live.begin() + static_cast<std::ptrdiff_t>(kLiveTrim));
+            live_base += kLiveTrim;
+        }
         live_dirty = true;
     }
 
@@ -311,6 +388,83 @@ public:
     std::vector<rs41::Telemetry> copy_live() {
         std::lock_guard<std::mutex> g(mu);
         return live;
+    }
+
+    // 웹 서비스가 재시작돼도 하루 기록이 사라지지 않게, 지금 쓰이고 있는 CSV(최근 10 분 안에 수정됨)로
+    // 라이브 버퍼를 미리 채운다. 수신기는 같은 프레임을 CSV 와 UDP 로 동시에 내보낸다.
+    size_t seed_live_from_csv(const std::string& csv_file) {
+        const auto c = get_csv(csv_file);
+        if (!c || c->load.rows.empty()) return 0;
+        std::vector<rs41::Telemetry> rows;
+        rows.reserve(c->load.rows.size());
+        std::string serial;
+        for (auto it = c->load.rows.rbegin(); it != c->load.rows.rend(); ++it) {
+            if (rs41::parse_iso_unix(it->timestamp) && !it->serial.empty()) { serial = it->serial; break; }
+        }
+        for (const auto& r : c->load.rows) {
+            if (!rs41::parse_iso_unix(r.timestamp)) continue;   // NUL 등으로 깨진 행
+            if (!serial.empty() && r.serial != serial) continue;
+            rows.push_back(r);
+        }
+        if (rows.size() > kLiveMax) rows.erase(rows.begin(), rows.end() - static_cast<std::ptrdiff_t>(kLiveMax));
+        std::lock_guard<std::mutex> g(mu);
+        if (!live.empty()) return 0;
+        live = std::move(rows);
+        live_dirty = true;
+        return live.size();
+    }
+
+    struct LiveInfo {
+        size_t count = 0;      // 버퍼에 있는 프레임 수
+        size_t total = 0;      // base + count (증분 커서)
+        size_t base = 0;
+        uint64_t epoch = 0;
+        std::string serial;
+    };
+
+    LiveInfo live_info() {
+        std::lock_guard<std::mutex> g(mu);
+        LiveInfo i;
+        i.count = live.size();
+        i.base = live_base;
+        i.total = live_base + live.size();
+        i.epoch = live_epoch;
+        if (!live.empty()) i.serial = live.back().serial;
+        return i;
+    }
+
+    // 전체 스냅샷 + 커서 정보
+    std::vector<rs41::Telemetry> snapshot_live(LiveInfo& info) {
+        std::lock_guard<std::mutex> g(mu);
+        info.count = live.size();
+        info.base = live_base;
+        info.total = live_base + live.size();
+        info.epoch = live_epoch;
+        if (!live.empty()) info.serial = live.back().serial;
+        return live;
+    }
+
+    // since(누적 순번) 이후 프레임 + 상태 계산용 앞쪽 ctx 개. new_from = 반환 벡터에서 새 프레임 시작 위치.
+    // since 가 범위 밖이면 reset=true (재시작/존데 변경/버퍼 정리).
+    std::vector<rs41::Telemetry> tail_live(long long since, size_t ctx, LiveInfo& info, size_t& new_from,
+                                           bool& reset) {
+        std::lock_guard<std::mutex> g(mu);
+        info.count = live.size();
+        info.base = live_base;
+        info.total = live_base + live.size();
+        info.epoch = live_epoch;
+        if (!live.empty()) info.serial = live.back().serial;
+        reset = since < 0 || static_cast<size_t>(since) < live_base || static_cast<size_t>(since) > info.total;
+        const size_t rel = reset ? live.size() : static_cast<size_t>(since) - live_base;
+        const size_t start = rel > ctx ? rel - ctx : 0;
+        new_from = rel - start;
+        return std::vector<rs41::Telemetry>(live.begin() + static_cast<std::ptrdiff_t>(start), live.end());
+    }
+
+    std::vector<rs41::Telemetry> recent_live(size_t n) {
+        std::lock_guard<std::mutex> g(mu);
+        const size_t start = live.size() > n ? live.size() - n : 0;
+        return std::vector<rs41::Telemetry>(live.begin() + static_cast<std::ptrdiff_t>(start), live.end());
     }
 
     bool take_dirty() {
@@ -335,20 +489,21 @@ public:
         return canon.string();
     }
 
-    const CachedCsv* get_csv(const std::string& basename) {
+    std::shared_ptr<const CachedCsv> get_csv(const std::string& basename) {
         const std::string path = safe_path(basename);
         if (path.empty()) return nullptr;
         std::error_code ec;
         const auto mt = fs::last_write_time(path, ec);
+        std::lock_guard<std::mutex> g(csv_mu);
         auto it = cache.find(basename);
-        if (it != cache.end() && it->second.ok && it->second.mtime == mt) return &it->second;
+        if (it != cache.end() && it->second && it->second->ok && it->second->mtime == mt) return it->second;
         try {
-            CachedCsv c;
-            c.load = rs41::load_radiosonde_csv(path);
-            c.mtime = mt;
-            c.ok = true;
-            cache[basename] = std::move(c);
-            return &cache[basename];
+            auto c = std::make_shared<CachedCsv>();
+            c->load = rs41::load_radiosonde_csv(path);
+            c->mtime = mt;
+            c->ok = true;
+            cache[basename] = c;
+            return c;
         } catch (const std::exception& e) {
             if (log) log->warn(std::string("CSV 읽기 실패: ") + e.what());
             return nullptr;
@@ -374,15 +529,27 @@ public:
             const auto name = ent.path().filename().string();
             const auto ext = rs41::to_lower(ent.path().extension().string());
             if (ext != ".csv" && ext != ".log") continue;
-            const auto* c = get_csv(name);
+            const auto c = get_csv(name);
             FlightInfo f;
             f.file = name;
             f.mtime = ent.last_write_time(ec);
             if (c && !c->load.rows.empty()) {
-                f.frames = static_cast<int>(c->load.rows.size());
-                f.serial = c->load.rows.front().serial;
-                f.start = c->load.rows.front().timestamp;
-                f.end = c->load.rows.back().timestamp;
+                const auto& rows = c->load.rows;
+                f.frames = static_cast<int>(rows.size());
+                // 전원이 갑자기 끊기면 CSV 에 NUL 바이트가 남을 수 있다. 목록에서는 NUL 을 지우고,
+                // 비어 버린 값은 건너뛴다 (데이터 파일은 건드리지 않는다).
+                // 행은 시각순으로 정렬돼 있고, 시각을 읽을 수 없는 행(NUL 과 붙은 행)은 맨 뒤로 간다.
+                // 그래서 시작/끝은 시각을 읽을 수 있는 첫/마지막 행으로 정한다.
+                for (const auto& r : rows) {
+                    if (f.serial.empty()) f.serial = strip_nul(r.serial);
+                    if (f.start.empty() && rs41::parse_iso_unix(r.timestamp)) f.start = strip_nul(r.timestamp);
+                    if (!f.start.empty() && !f.serial.empty()) break;
+                }
+                for (auto it = rows.rbegin(); it != rows.rend() && f.end.empty(); ++it) {
+                    if (rs41::parse_iso_unix(it->timestamp)) f.end = strip_nul(it->timestamp);
+                }
+                if (f.start.empty()) f.start = strip_nul(rows.front().timestamp);
+                if (f.end.empty()) f.end = strip_nul(rows.back().timestamp);
                 if (f.start.size() >= 10) f.date = f.start.substr(0, 10);
             }
             out.push_back(std::move(f));
@@ -401,23 +568,47 @@ public:
 };
 
 static std::string flight_payload(const std::string& file, const std::vector<rs41::Telemetry>& rows,
-                                  const std::string& source, bool live) {
+                                  const std::string& source, bool live, bool lite = false,
+                                  const std::string& cursor = std::string()) {
     std::ostringstream o;
     o << "{\"ok\":true,\"file\":\"" << json_escape(file) << "\""
       << ",\"source\":\"" << json_escape(source) << "\""
+      << cursor
       << ",\"status\":" << status_from_rows(rows, source, live)
       << ",\"xdata\":" << xdata_latest_json(rows)
       << ",\"xdata_fields\":" << xdata_fields_json(rows)
-      << ",\"points\":[";
-    bool first = true;
-    // 매우 긴 로그는 샘플링하지 않고 전부 보냄(합성 샘플 ~1500행은 충분).
-    for (const auto& t : rows) {
-        if (!first) o << ",";
-        first = false;
-        o << point_json(t);
-    }
-    o << "]}";
+      << ",\"points\":";
+    // 매우 긴 로그도 샘플링하지 않고 전부 보낸다. 휴대폰은 lite=1 + since= 증분 조회를 쓴다.
+    points_json(o, rows, 0, lite);
+    o << "}";
     return o.str();
+}
+
+static std::string cursor_json(uint64_t epoch, size_t base, size_t total) {
+    return ",\"epoch\":" + std::to_string(epoch) + ",\"base\":" + std::to_string(base) +
+           ",\"total\":" + std::to_string(total);
+}
+
+// since 이후 프레임만. status 는 앞쪽 문맥 행까지 써서 전체 응답과 같은 값이 나오게 한다.
+static std::string incremental_payload(const std::string& file, const std::vector<rs41::Telemetry>& rows,
+                                       size_t new_from, const std::string& source, bool live, bool lite,
+                                       long long since, uint64_t epoch, size_t base, size_t total) {
+    std::ostringstream o;
+    o << "{\"ok\":true,\"file\":\"" << json_escape(file) << "\""
+      << ",\"source\":\"" << json_escape(source) << "\""
+      << ",\"incremental\":true,\"reset\":false,\"since\":" << since
+      << cursor_json(epoch, base, total)
+      << ",\"status\":" << status_from_rows(rows, source, live)
+      << ",\"xdata\":" << xdata_latest_json(rows)
+      << ",\"points\":";
+    points_json(o, rows, new_from, lite);
+    o << "}";
+    return o.str();
+}
+
+static std::string reset_payload(const std::string& file, uint64_t epoch, size_t base, size_t total) {
+    return "{\"ok\":true,\"file\":\"" + json_escape(file) + "\",\"incremental\":true,\"reset\":true" +
+           cursor_json(epoch, base, total) + ",\"points\":[]}";
 }
 
 static std::string find_web_root(const std::string& cli) {
@@ -602,6 +793,21 @@ int main(int argc, char** argv) {
     store.log = &log;
 
 #ifndef _WIN32
+    if (udp_listen > 0) {
+        for (const auto& f : store.list_flights()) {
+            const auto ext = rs41::to_lower(fs::path(f.file).extension().string());
+            if (ext != ".csv") continue;
+            const auto age = fs::file_time_type::clock::now() - f.mtime;
+            if (age < std::chrono::minutes(10)) {
+                const size_t n = store.seed_live_from_csv(f.file);
+                if (n) log.info("라이브 버퍼를 " + f.file + " 의 " + std::to_string(n) + " 프레임으로 채웠습니다");
+            }
+            break;  // 가장 최근 CSV 만 본다
+        }
+    }
+#endif
+
+#ifndef _WIN32
     std::thread udp_thr;
     if (udp_listen > 0) {
         udp_thr = std::thread([&] { udp_listen_loop(udp_listen, store, log); });
@@ -621,7 +827,7 @@ int main(int argc, char** argv) {
         std::vector<rs41::Telemetry> extra;
         const std::vector<rs41::Telemetry>* extra_ptr = nullptr;
         if (store.has_live()) {
-            rows = store.copy_live();
+            rows = store.recent_live(64);  // 상태는 마지막 몇 프레임만 본다
             source = "udp";
             live = true;
             // 수신기 재시작 직후 라이브 JSON 에 PTU 가 없을 수 있다. 같은 존데의 최근 CSV 로 채운다.
@@ -630,7 +836,7 @@ int main(int argc, char** argv) {
                 for (const auto& f : store.list_flights()) {
                     if (f.serial != serial) continue;
                     if (f.file.size() < 4 || f.file.compare(f.file.size() - 4, 4, ".csv") != 0) continue;
-                    if (const auto* c = store.get_csv(f.file)) {
+                    if (const auto c = store.get_csv(f.file)) {
                         extra = c->load.rows;
                         extra_ptr = &extra;
                     }
@@ -640,7 +846,7 @@ int main(int argc, char** argv) {
         } else {
             const auto f = store.newest_file();
             if (!f.empty()) {
-                if (const auto* c = store.get_csv(f)) rows = c->load.rows;
+                if (const auto c = store.get_csv(f)) rows = c->load.rows;
             }
         }
         res.set_content("{\"ok\":true,\"status\":" + status_from_rows(rows, source, live, extra_ptr) + "}",
@@ -652,11 +858,12 @@ int main(int argc, char** argv) {
         std::ostringstream o;
         o << "{\"ok\":true,\"flights\":[";
         bool first = true;
-        if (store.has_live()) {
-            auto live = store.copy_live();
+        const auto li = store.live_info();
+        if (li.count > 0) {
             o << "{\"file\":\"live\",\"serial\":\""
-              << json_escape(live.empty() ? "LIVE" : live.back().serial)
-              << "\",\"date\":\"live\",\"frames\":" << live.size() << "}";
+              << json_escape(li.serial.empty() ? "LIVE" : li.serial)
+              << "\",\"date\":\"live\",\"frames\":" << li.count
+              << ",\"total\":" << li.total << ",\"epoch\":" << li.epoch << "}";
             first = false;
         }
         for (const auto& f : list) {
@@ -671,24 +878,66 @@ int main(int argc, char** argv) {
         res.set_content(o.str(), "application/json; charset=utf-8");
     });
 
+    // /api/flight?file=<csv|live>            전체 (기존 형식 + epoch/base/total)
+    //   &lite=1                               휴대폰용 가벼운 점 (헥스/aux 제외)
+    //   &since=N[&epoch=E]                    N(=이전 응답의 total) 이후 프레임만. 범위 밖/epoch 불일치면 reset:true
     svr.Get("/api/flight", [&](const httplib::Request& req, httplib::Response& res) {
         std::string file = req.has_param("file") ? req.get_param_value("file") : "";
+        const bool lite = req.has_param("lite") && req.get_param_value("lite") != "0";
+        const bool inc = req.has_param("since");
+        long long since = 0;
+        if (inc) {
+            try { since = std::stoll(req.get_param_value("since")); } catch (...) { since = -1; }
+        }
+        bool epoch_given = false;
+        uint64_t want_epoch = 0;
+        if (req.has_param("epoch")) {
+            try { want_epoch = std::stoull(req.get_param_value("epoch")); epoch_given = true; } catch (...) {}
+        }
+        res.set_header("Cache-Control", "no-store");
+        const char* kJson = "application/json; charset=utf-8";
         if (file == "live" || (file.empty() && store.has_live())) {
-            auto rows = store.copy_live();
-            res.set_content(flight_payload("live", rows, "udp", true),
-                            "application/json; charset=utf-8");
+            if (inc) {
+                Store::LiveInfo info;
+                size_t new_from = 0;
+                bool reset = false;
+                auto rows = store.tail_live(since, 40, info, new_from, reset);
+                if (reset || (epoch_given && want_epoch != info.epoch)) {
+                    res.set_content(reset_payload("live", info.epoch, info.base, info.total), kJson);
+                } else {
+                    res.set_content(incremental_payload("live", rows, new_from, "udp", true, lite, since,
+                                                        info.epoch, info.base, info.total), kJson);
+                }
+                return;
+            }
+            Store::LiveInfo info;
+            auto rows = store.snapshot_live(info);
+            res.set_content(flight_payload("live", rows, "udp", true, lite,
+                                           cursor_json(info.epoch, info.base, info.total)), kJson);
             return;
         }
         if (file.empty()) file = store.newest_file();
-        const auto* c = file.empty() ? nullptr : store.get_csv(file);
+        const auto c = file.empty() ? nullptr : store.get_csv(file);
         if (!c) {
             res.status = 404;
-            res.set_content("{\"ok\":false,\"error\":\"flight not found\"}",
-                            "application/json; charset=utf-8");
+            res.set_content("{\"ok\":false,\"error\":\"flight not found\"}", kJson);
             return;
         }
-        res.set_content(flight_payload(file, c->load.rows, "csv", false),
-                        "application/json; charset=utf-8");
+        const auto& rows = c->load.rows;
+        // CSV 는 epoch 0 고정. 행 수가 줄면(파일 교체) reset.
+        if (inc) {
+            if (since < 0 || static_cast<size_t>(since) > rows.size() || (epoch_given && want_epoch != 0)) {
+                res.set_content(reset_payload(file, 0, 0, rows.size()), kJson);
+                return;
+            }
+            const size_t s0 = static_cast<size_t>(since);
+            const size_t start = s0 > 40 ? s0 - 40 : 0;
+            std::vector<rs41::Telemetry> tail(rows.begin() + static_cast<std::ptrdiff_t>(start), rows.end());
+            res.set_content(incremental_payload(file, tail, s0 - start, "csv", false, lite, since, 0, 0,
+                                                rows.size()), kJson);
+            return;
+        }
+        res.set_content(flight_payload(file, rows, "csv", false, lite, cursor_json(0, 0, rows.size())), kJson);
     });
 
     svr.Get("/api/download", [&](const httplib::Request& req, httplib::Response& res) {

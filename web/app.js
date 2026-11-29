@@ -1,7 +1,8 @@
 
 (function () {
   const $ = (s, r) => (r || document).querySelector(s);
-  const state = { flights: [], current: null, data: null, tab: "basic", axis: {}, _axisFlight: "" };
+  const state = { flights: [], current: null, data: null, tab: "basic", axis: {}, _axisFlight: "",
+    sync: { file: null, epoch: null, total: 0, poll: false }, busy: false, loadSeq: 0 };
 
   function fmt(v, n, u) {
     if (v === null || v === undefined || Number.isNaN(v)) return "—";
@@ -74,6 +75,30 @@
     return cur;
   }
 
+  // 그리기 전용 축소: 데이터는 전부 두고, 연속한 점 묶음마다 x/y 최소·최대 점만 순서대로 남긴다.
+  // 시간 그래프는 픽셀당 최소/최대, 고도 프로파일은 외곽선이 그대로 보인다.
+  function decimate(pts, maxN) {
+    const n = pts.length;
+    if (n <= maxN) return pts;
+    const buckets = Math.max(1, Math.floor(maxN / 4));
+    const size = Math.ceil(n / buckets);
+    const out = [];
+    for (let s = 0; s < n; s += size) {
+      const e = Math.min(n, s + size);
+      let iy0 = s, iy1 = s, ix0 = s, ix1 = s;
+      for (let i = s + 1; i < e; i++) {
+        const p = pts[i];
+        if (p.y < pts[iy0].y) iy0 = i;
+        if (p.y > pts[iy1].y) iy1 = i;
+        if (p.x < pts[ix0].x) ix0 = i;
+        if (p.x > pts[ix1].x) ix1 = i;
+      }
+      const idx = [s, iy0, iy1, ix0, ix1, e - 1].sort((a, b) => a - b);
+      for (let k = 0; k < idx.length; k++) if (k === 0 || idx[k] !== idx[k - 1]) out.push(pts[idx[k]]);
+    }
+    return out;
+  }
+
   function drawChart(canvas, series, opts) {
     const ctx = canvas.getContext("2d");
     const dpr = window.devicePixelRatio || 1;
@@ -93,15 +118,23 @@
           color: s.color, label: s.label
         }))
       : [{ pts: series.filter(p => Number.isFinite(p.x) && Number.isFinite(p.y)), color: null, label: "" }];
-    const pts = groupsIn.flatMap(g => g.pts);
+    const pts = [];
+    groupsIn.forEach(g => { for (let i = 0; i < g.pts.length; i++) pts.push(g.pts[i]); });
     if (!pts.length) {
       ctx.fillStyle = "#5c6b7a";
       ctx.font = "13px sans-serif";
       ctx.fillText((opts && opts.emptyText) || "데이터 없음", pad.l, h / 2);
       return;
     }
-    let xmin = Math.min(...pts.map(p => p.x)), xmax = Math.max(...pts.map(p => p.x));
-    const dmin = Math.min(...pts.map(p => p.y)), dmax = Math.max(...pts.map(p => p.y));
+    // 수만 개 점에서도 스택이 넘치지 않게 반복문으로 범위를 구한다 (축 범위는 전체 데이터 기준).
+    let xmin = Infinity, xmax = -Infinity, dmin = Infinity, dmax = -Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (p.x < xmin) xmin = p.x;
+      if (p.x > xmax) xmax = p.x;
+      if (p.y < dmin) dmin = p.y;
+      if (p.y > dmax) dmax = p.y;
+    }
     if (xmin === xmax) { xmin -= 1; xmax += 1; }
     const xpad = (xmax - xmin) * 0.05;
     xmin -= xpad; xmax += xpad;
@@ -141,13 +174,14 @@
     ctx.strokeStyle = "#444";
     ctx.strokeRect(pad.l, pad.t, iw, ih);
     const colors = opts && opts.colors ? opts.colors : ["#1f4e8c", "#d35400"];
+    const maxDraw = Math.max(400, Math.floor(iw * 4));
     if (overlay) {
       groupsIn.forEach((g) => {
         if (!g.pts.length) return;
         ctx.beginPath();
         ctx.strokeStyle = g.color || colors[0];
         ctx.lineWidth = 2;
-        g.pts.forEach((p, i) => { if (i === 0) ctx.moveTo(sx(p.x), sy(p.y)); else ctx.lineTo(sx(p.x), sy(p.y)); });
+        decimate(g.pts, maxDraw).forEach((p, i) => { if (i === 0) ctx.moveTo(sx(p.x), sy(p.y)); else ctx.lineTo(sx(p.x), sy(p.y)); });
         ctx.stroke();
       });
       if (opts && opts.legend) {
@@ -171,7 +205,7 @@
         ctx.beginPath();
         ctx.strokeStyle = colors[gi] || colors[0];
         ctx.lineWidth = 2;
-        g.forEach((p, i) => { if (i === 0) ctx.moveTo(sx(p.x), sy(p.y)); else ctx.lineTo(sx(p.x), sy(p.y)); });
+        decimate(g, maxDraw).forEach((p, i) => { if (i === 0) ctx.moveTo(sx(p.x), sy(p.y)); else ctx.lineTo(sx(p.x), sy(p.y)); });
         ctx.stroke();
       });
     }
@@ -196,9 +230,14 @@
       ctx.fillText(emptyText || "위치 데이터 없음", 16, h / 2);
       return;
     }
-    const lats = valid.map(p => p.lat), lons = valid.map(p => p.lon);
-    let minLa = Math.min(...lats), maxLa = Math.max(...lats);
-    let minLo = Math.min(...lons), maxLo = Math.max(...lons);
+    let minLa = Infinity, maxLa = -Infinity, minLo = Infinity, maxLo = -Infinity;
+    for (let i = 0; i < valid.length; i++) {
+      const p = valid[i];
+      if (p.lat < minLa) minLa = p.lat;
+      if (p.lat > maxLa) maxLa = p.lat;
+      if (p.lon < minLo) minLo = p.lon;
+      if (p.lon > maxLo) maxLo = p.lon;
+    }
     if (maxLa === minLa) { minLa -= 0.01; maxLa += 0.01; }
     if (maxLo === minLo) { minLo -= 0.01; maxLo += 0.01; }
     const pad = 16;
@@ -212,7 +251,8 @@
     ctx.strokeStyle = "#1f4e8c";
     ctx.lineWidth = 2;
     ctx.beginPath();
-    valid.forEach((p, i) => { if (i === 0) ctx.moveTo(X(p.lon), Y(p.lat)); else ctx.lineTo(X(p.lon), Y(p.lat)); });
+    const path = valid.length > 4000 ? decimate(valid.map(p => ({ x: p.lon, y: p.lat })), 4000).map(q => ({ lon: q.x, lat: q.y })) : valid;
+    path.forEach((p, i) => { if (i === 0) ctx.moveTo(X(p.lon), Y(p.lat)); else ctx.lineTo(X(p.lon), Y(p.lat)); });
     ctx.stroke();
     const last = valid[valid.length - 1];
     const first = valid[0];
@@ -236,6 +276,12 @@
     if (!ts) return NaN;
     const t = Date.parse(ts);
     return isNaN(t) ? NaN : t / 1000;
+  }
+
+  // 점마다 시각을 한 번만 파싱해 둔다 (매 렌더마다 Date.parse 를 수만 번 하지 않게).
+  function tOf(p) {
+    if (p._t === undefined) p._t = unixOf(p.timestamp);
+    return p._t;
   }
 
 
@@ -375,8 +421,8 @@
       const cv = document.getElementById("c-eg" + idx + "-" + i);
       if (!cv) return;
       const series = pts.filter(p => p.eg_modules && p.eg_modules[idx - 1] && p.eg_modules[idx - 1].has &&
-        Number.isFinite(p.eg_modules[idx - 1][f.key]) && Number.isFinite(unixOf(p.timestamp)))
-        .map(p => ({ x: unixOf(p.timestamp), y: p.eg_modules[idx - 1][f.key] }));
+        Number.isFinite(p.eg_modules[idx - 1][f.key]) && Number.isFinite(tOf(p)))
+        .map(p => ({ x: tOf(p), y: p.eg_modules[idx - 1][f.key] }));
       drawChart(cv, series, { xlabel: "시각 (UTC)", xTime: true, colors: [EG_COLORS[(idx - 1) % 3]], emptyText: "아직 값 없음" });
     });
   }
@@ -428,8 +474,8 @@
         label: "EG " + idx,
         color: EG_COLORS[idx - 1],
         points: pts.filter(p => p.eg_modules && p.eg_modules[idx - 1] && p.eg_modules[idx - 1].has &&
-          Number.isFinite(p.eg_modules[idx - 1][f.key]) && Number.isFinite(unixOf(p.timestamp)))
-          .map(p => ({ x: unixOf(p.timestamp), y: p.eg_modules[idx - 1][f.key] }))
+          Number.isFinite(p.eg_modules[idx - 1][f.key]) && Number.isFinite(tOf(p)))
+          .map(p => ({ x: tOf(p), y: p.eg_modules[idx - 1][f.key] }))
       })).filter(s => s.points.length);
       if (!multi.length) {
         drawChart(cv, [], { emptyText: "아직 값 없음" });
@@ -451,20 +497,23 @@
     const pts = data.points || [];
     const ib = burstIndex(pts);
     const noAlt = state.nogps ? "GPS 없음 — 고도 데이터 없음" : "데이터 없음";
-    const tseries = pts.filter(p => Number.isFinite(p.temp) && Number.isFinite(p.alt))
-      .map(p => ({ x: p.temp, y: p.alt, down: pts.indexOf(p) > ib }));
-    const hseries = pts.filter(p => Number.isFinite(p.humidity) && Number.isFinite(p.alt))
-      .map(p => ({ x: p.humidity, y: p.alt, down: pts.indexOf(p) > ib }));
-    const aseries = pts.filter(p => Number.isFinite(p.alt) && Number.isFinite(unixOf(p.timestamp)))
-      .map(p => ({ x: unixOf(p.timestamp), y: p.alt, down: pts.indexOf(p) > ib }));
+    const tseries = [], hseries = [], aseries = [];
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i], down = i > ib;
+      if (!Number.isFinite(p.alt)) continue;
+      if (Number.isFinite(p.temp)) tseries.push({ x: p.temp, y: p.alt, down });
+      if (Number.isFinite(p.humidity)) hseries.push({ x: p.humidity, y: p.alt, down });
+      const t = tOf(p);
+      if (Number.isFinite(t)) aseries.push({ x: t, y: p.alt, down });
+    }
     const cTemp = $("#c-temp"), cHum = $("#c-hum"), cTime = $("#c-time"), cMap = $("#c-map");
     if (!cTemp) return;
     drawChart(cTemp, tseries, { xlabel: "온도 (°C)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
     drawChart(cHum, hseries, { xlabel: "상대습도 (%)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
     drawChart(cTime, aseries, { xlabel: "시각 (UTC)", yMin0: true, xTime: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
     drawMap(cMap, pts, state.nogps ? "GPS 없음 — 위치 데이터 없음" : "위치 데이터 없음");
-    const trend = (key) => pts.filter(p => Number.isFinite(p[key]) && Number.isFinite(unixOf(p.timestamp)))
-      .map(p => ({ x: unixOf(p.timestamp), y: p[key] }));
+    const trend = (key) => pts.filter(p => Number.isFinite(p[key]) && Number.isFinite(tOf(p)))
+      .map(p => ({ x: tOf(p), y: p[key] }));
     const tOpts = (label) => ({ xlabel: label, xTime: true, colors: ["#1f4e8c"], emptyText: "아직 값 없음" });
     drawChart($("#c-t-time"), trend("temp"), tOpts("시각 (UTC)"));
     drawChart($("#c-rh-time"), trend("humidity"), tOpts("시각 (UTC)"));
@@ -569,18 +618,90 @@
     });
   }
 
+  async function getJson(url) {
+    const r = await fetch(url, { cache: "no-store" });
+    if (r.status === 401) { location.reload(); throw new Error("unauthorized"); }
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return r.json();
+  }
+
+  function newestCsv() {
+    const f = (state.flights || []).find(x => x.file && x.file !== "live");
+    return f ? f.file : null;
+  }
+
+  // 전체 로딩: 페이지를 열 때, 비행을 바꿀 때, 서버 버퍼가 리셋됐을 때만.
   async function loadFlight(file) {
-    const q = file ? ("?file=" + encodeURIComponent(file)) : "";
-    const r = await fetch("/api/flight" + q);
-    const data = await r.json();
-    if (data.file) state.current = data.file;
-    render(data);
-    renderFlights(state.flights);
+    const seq = ++state.loadSeq;
+    state.busy = true;
+    try {
+      const q = "?lite=1" + (file ? "&file=" + encodeURIComponent(file) : "");
+      const data = await getJson("/api/flight" + q);
+      if (seq !== state.loadSeq || !data || data.ok === false) return;
+      const pts = data.points || (data.points = []);
+      for (let i = 0; i < pts.length; i++) tOf(pts[i]);
+      if (data.file) state.current = data.file;
+      const live = data.source === "udp";
+      state.sync = {
+        file: data.file || file,
+        epoch: data.epoch != null ? data.epoch : null,
+        total: data.total != null ? data.total : pts.length,
+        // 라이브와, 아직 쌓이고 있는 가장 최근 CSV 만 증분으로 이어 받는다. 지난 CSV 는 고정.
+        poll: live || (data.file && data.file === newestCsv())
+      };
+      render(data);
+      renderFlights(state.flights);
+    } catch (e) {
+      // 다음 주기에 다시 시도
+    } finally {
+      if (seq === state.loadSeq) state.busy = false;
+    }
+  }
+
+  // 증분: 지난번 total 이후 프레임만 받아 붙인다. 요청이 진행 중이면 새로 시작하지 않는다.
+  async function pollFlight() {
+    const sy = state.sync;
+    if (state.busy || !sy.poll || !state.data || document.hidden) return;
+    // SSE 가 1 초마다 깨워도 휴대폰이 매초 전체 그래프를 다시 그리지 않게 2 초 간격으로 묶는다.
+    const now = Date.now();
+    if (now - (state.lastPoll || 0) < 2000) return;
+    state.lastPoll = now;
+    const seq = state.loadSeq;
+    state.busy = true;
+    let reload = false;
+    try {
+      reload = await pollOnce(sy, seq);
+    } catch (e) {
+      if (String(e && e.message).indexOf("HTTP 404") === 0) reload = true;
+    } finally {
+      if (seq === state.loadSeq) state.busy = false;
+    }
+    if (reload && seq === state.loadSeq) loadFlight(sy.file === "live" ? "live" : sy.file);
+  }
+
+  // true 를 돌려주면 전체 재로딩이 필요하다 (서버 재시작, 존데 변경, 버퍼 리셋).
+  async function pollOnce(sy, seq) {
+    const url = "/api/flight?lite=1&file=" + encodeURIComponent(sy.file) + "&since=" + sy.total +
+      (sy.epoch != null ? "&epoch=" + sy.epoch : "");
+    const d = await getJson(url);
+    if (seq !== state.loadSeq || !d || d.ok === false) return false;
+    if (d.reset || (sy.epoch != null && d.epoch !== sy.epoch) || d.total < sy.total ||
+        (d.status && state.data.status && d.status.serial && state.data.status.serial &&
+         d.status.serial !== state.data.status.serial)) {
+      return true;
+    }
+    const add = d.points || [];
+    const pts = state.data.points;
+    for (let i = 0; i < add.length; i++) { tOf(add[i]); pts.push(add[i]); }
+    sy.total = d.total;
+    if (d.status) state.data.status = d.status;
+    if (d.xdata) state.data.xdata = d.xdata;
+    if (add.length) render(state.data);
+    return false;
   }
 
   async function refreshList() {
-    const r = await fetch("/api/flights");
-    const data = await r.json();
+    const data = await getJson("/api/flights");
     renderFlights(data.flights || []);
     return data;
   }
@@ -591,7 +712,8 @@
     const params = new URLSearchParams(window.location.search);
     const staticMode = params.get("static") === "1";
     if (params.get("file")) state.current = params.get("file");
-    const list = await refreshList();
+    let list = { flights: [] };
+    try { list = await refreshList(); } catch (e) {}
     if (!state.current && list.flights && list.flights.length) {
       state.current = list.flights[0].file;
     }
@@ -606,12 +728,14 @@
             if (msg.status) {
               // If live frames belong to current/latest flight, reload points occasionally
             }
-            if (msg.refresh) loadFlight(state.current);
+            if (msg.refresh) pollFlight();
           } catch (e) {}
         };
       } catch (e) {}
     }
-    setInterval(() => { loadFlight(state.current); refreshList(); }, 4000);
+    setInterval(pollFlight, 4000);
+    setInterval(() => { refreshList().catch(() => {}); }, 15000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) pollFlight(); });
   }
 
   document.querySelectorAll('input[name="xdata-axis"]').forEach(r => {
