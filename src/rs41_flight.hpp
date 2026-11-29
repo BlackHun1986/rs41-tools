@@ -32,6 +32,7 @@ struct Config {
     double gap_s = 60.0;        // 이보다 긴 GPS 빈틈은 연속으로 보지 않음
     double lost_s = 600.0;      // 비행 중 이보다 긴 GPS 빈틈이면 비행을 닫음 (flight_lost_s)
     double min_ascent_m = 100;  // 발사 지점 대비 이만큼 오르지 않으면 비행으로 치지 않음 (flight_min_ascent_m)
+    double max_alt_m = 50000;   // 이보다 높은 GPS 고도는 오류로 보고 GPS 없음 취급 (flight_max_alt_m; 존데는 ~35 km 에서 터짐)
     double max_climb_ms = 40;   // 이보다 빠른 "상승" 은 GPS 오류로 보고 세지 않음 (flight_max_climb_ms; 풍선은 5–8 m/s)
     std::vector<std::string> columns;  // 비면 기본 열
     std::string missing = "-";  // 값이 없을 때
@@ -47,8 +48,9 @@ struct Flight {
     bool lost = false;       // GPS 가 오래 끊겨 닫았는지
 };
 
-inline bool gps_ok(const rs41::Telemetry& r) {
-    return r.gps_valid && r.sats != 0 && std::isfinite(r.alt) && std::isfinite(r.lat) && std::isfinite(r.lon);
+inline bool gps_ok(const rs41::Telemetry& r, double max_alt_m = 50000) {
+    return r.gps_valid && r.sats != 0 && std::isfinite(r.alt) && std::isfinite(r.lat) && std::isfinite(r.lon) &&
+           (max_alt_m <= 0 || r.alt <= max_alt_m);
 }
 
 inline double t_of(const rs41::Telemetry& r) {
@@ -62,7 +64,7 @@ inline std::vector<Flight> detect_flights(const std::vector<rs41::Telemetry>& ro
     const int N = cfg.n_frames < 1 ? 1 : cfg.n_frames;
     std::map<std::string, std::vector<size_t>> by_serial;
     for (size_t i = 0; i < rows.size(); ++i) {
-        if (!gps_ok(rows[i]) || !std::isfinite(t_of(rows[i]))) continue;
+        if (!gps_ok(rows[i], cfg.max_alt_m) || !std::isfinite(t_of(rows[i]))) continue;
         by_serial[rows[i].serial].push_back(i);
     }
     for (const auto& kv : by_serial) {
@@ -321,6 +323,10 @@ inline bool apply_config_key(Config& c, const std::string& k, const std::string&
         return true;
     }
     if (k == "edt_missing" || k == "edt-missing") { c.missing = v; return true; }
+    if (k == "flight_max_alt_m" || k == "flight-max-alt-m") {
+        try { c.max_alt_m = std::stod(v); } catch (...) {}
+        return true;
+    }
     if (k == "flight_max_climb_ms" || k == "flight-max-climb-ms") {
         try { c.max_climb_ms = std::stod(v); } catch (...) {}
         return true;
