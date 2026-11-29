@@ -274,6 +274,7 @@ if [[ -x "${BUILD}/rs41_web" ]]; then
   mkdir -p "${WEB_DIR}"
   cp -f "${ROOT}/samples/sample_autorx.csv" "${WEB_DIR}/SYNTH001_20260315.csv"
   cp -f "${ROOT}/samples/sample_eg_flight.csv" "${WEB_DIR}/EGDEMO01_20260315.csv"
+  cp -f "${ROOT}/samples/sample_eg3_flight.csv" "${WEB_DIR}/EG3CHAIN_20261129.csv"
   WEB_PORT=18080
   "${BUILD}/rs41_web" --output-dir "${WEB_DIR}" --port "${WEB_PORT}" --bind 127.0.0.1 \
     --web-root "${ROOT}/web" --udp-listen 0 --log-file "${TMP}/web.log" \
@@ -306,6 +307,13 @@ if [[ -x "${BUILD}/rs41_web" ]]; then
     curl -fsS "http://127.0.0.1:${WEB_PORT}/api/download?file=EGDEMO01_20260315.csv" -o "${TMP}/dl.csv"
     grep -q "EGDEMO01" "${TMP}/dl.csv" && a=1 || a=0
     check "GET /api/download" "${a}"
+    curl -fsS "http://127.0.0.1:${WEB_PORT}/" | grep -q 'data-tab="eg1"' && a=1 || a=0
+    check "GET / EG 탭 버튼" "${a}"
+    curl -fsS "http://127.0.0.1:${WEB_PORT}/api/flight?file=EG3CHAIN_20261129.csv" -o "${TMP}/api_eg3.json"
+    grep -q "eg_modules" "${TMP}/api_eg3.json" && grep -q "EG3CHAIN" "${TMP}/api_eg3.json" && a=1 || a=0
+    check "GET /api/flight 3모듈 eg_modules" "${a}"
+    if python3 "${ROOT}/tests/check_eg3_api.py" "${TMP}/api_eg3.json"; then a=1; else a=0; fi
+    check "3모듈 값이 슬롯 1/2/3 에 분리" "${a}"
     mkdir -p "${ROOT}/output"
     if command -v google-chrome >/dev/null 2>&1 || command -v google-chrome-stable >/dev/null 2>&1; then
       CHROME="$(command -v google-chrome-stable || command -v google-chrome)"

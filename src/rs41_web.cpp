@@ -74,6 +74,40 @@ static std::string json_int(int v, int invalid = -1) {
     return std::to_string(v);
 }
 
+static std::string eg_module_json(const rs41::EgModule& m, int index) {
+    std::ostringstream o;
+    o << "{\"index\":" << index
+      << ",\"has\":" << (m.has ? "true" : "false")
+      << ",\"daisy_index\":" << (m.daisy_index >= 0 ? std::to_string(m.daisy_index) : "null")
+      << ",\"count\":" << (m.count >= 0 ? std::to_string(m.count) : "null")
+      << ",\"battery_v\":" << json_num(m.battery_v, 2)
+      << ",\"internal_temp_c\":" << json_num(m.internal_temp_c, 2)
+      << ",\"voltage_v\":" << json_num(m.voltage_v, 6)
+      << ",\"sensor_temp_c\":" << json_num(m.sensor_temp_c, 2)
+      << ",\"reserved\":\"" << json_escape(m.reserved) << "\""
+      << ",\"hex\":\"" << json_escape(m.hex) << "\"}";
+    return o.str();
+}
+
+static std::string eg_modules_json(const rs41::Telemetry& t) {
+    std::ostringstream o;
+    o << "[";
+    for (int i = 0; i < rs41::kEgModuleCount; ++i) {
+        if (i) o << ",";
+        o << eg_module_json(t.eg[static_cast<size_t>(i)], i + 1);
+    }
+    o << "]";
+    return o.str();
+}
+
+static const rs41::EgModule* first_eg_module(const rs41::Telemetry& t) {
+    if (t.eg[0].has) return &t.eg[0];
+    for (const auto& m : t.eg) {
+        if (m.has) return &m;
+    }
+    return nullptr;
+}
+
 static std::string point_json(const rs41::Telemetry& t) {
     std::ostringstream o;
     o << "{\"timestamp\":\"" << json_escape(t.timestamp) << "\""
@@ -98,18 +132,29 @@ static std::string point_json(const rs41::Telemetry& t) {
         std::ostringstream xd;
         xd << "{";
         bool first = true;
-        for (const auto& b : rs41::parse_xdata(t.aux_data)) {
-            if (!b.has_id) continue;
-            for (const auto& f : rs41::decoded_fields_for_hex(b.hex)) {
+        // 하위 호환: 평탄 키는 1번(또는 첫) EG 모듈 값
+        if (const auto* m = first_eg_module(t)) {
+            for (const auto& f : rs41::decoded_fields_for_hex(m->hex)) {
                 if (!f.valid) continue;
                 if (!first) xd << ",";
                 first = false;
                 xd << "\"" << json_escape(f.key) << "\":" << json_num(f.value, f.precision);
             }
+        } else {
+            for (const auto& b : rs41::parse_xdata(t.aux_data)) {
+                if (!b.has_id || b.id == 0x4C) continue;
+                for (const auto& f : rs41::decoded_fields_for_hex(b.hex)) {
+                    if (!f.valid) continue;
+                    if (!first) xd << ",";
+                    first = false;
+                    xd << "\"" << json_escape(f.key) << "\":" << json_num(f.value, f.precision);
+                }
+            }
         }
         xd << "}";
         o << xd.str();
     }
+    o << ",\"eg_modules\":" << eg_modules_json(t);
     o << "}";
     return o.str();
 }
@@ -127,6 +172,7 @@ static std::string xdata_fields_json(const std::vector<rs41::Telemetry>& rows) {
           << ",\"name\":\"" << json_escape(s.name) << "\""
           << ",\"unit\":\"" << json_escape(s.unit) << "\""
           << ",\"id\":\"" << json_escape(rs41::format_id_hex(s.instrument_id)) << "\""
+          << ",\"module\":" << s.module
           << ",\"precision\":" << s.precision
           << ",\"points\":" << s.values.size() << "}";
     }
@@ -137,25 +183,49 @@ static std::string xdata_fields_json(const std::vector<rs41::Telemetry>& rows) {
 static std::string xdata_latest_json(const std::vector<rs41::Telemetry>& rows) {
     std::map<uint8_t, rs41::XdataBlock> last;
     std::vector<rs41::XdataBlock> unknown;
+    rs41::Telemetry last_eg;
+    bool have_eg = false;
     for (const auto& r : rows) {
         for (const auto& b : rs41::parse_xdata(r.aux_data)) {
+            if (b.has_id && b.id == 0x4C) continue;
             if (b.has_id) last[b.id] = b;
             else unknown.push_back(b);
+        }
+        for (int i = 0; i < rs41::kEgModuleCount; ++i) {
+            if (r.eg[static_cast<size_t>(i)].has) {
+                last_eg.eg[static_cast<size_t>(i)] = r.eg[static_cast<size_t>(i)];
+                have_eg = true;
+            }
         }
     }
     std::ostringstream o;
     o << "[";
     bool first = true;
-    auto emit = [&](const rs41::XdataBlock& b) {
+    auto emit = [&](const rs41::XdataBlock& b, int module = 0) {
         if (!first) o << ",";
         first = false;
         o << "{\"id\":\"" << (b.has_id ? rs41::format_id_hex(b.id) : "")
           << "\",\"name\":\"" << json_escape(b.instrument_name)
           << "\",\"hex\":\"" << json_escape(b.hex)
-          << "\",\"decoded\":\"" << json_escape(b.decoded) << "\"}";
+          << "\",\"decoded\":\"" << json_escape(b.decoded) << "\""
+          << ",\"module\":" << module << "}";
     };
-    for (const auto& kv : last) emit(kv.second);
-    if (!unknown.empty()) emit(unknown.back());
+    if (have_eg) {
+        for (int i = 0; i < rs41::kEgModuleCount; ++i) {
+            const auto& m = last_eg.eg[static_cast<size_t>(i)];
+            if (!m.has) continue;
+            rs41::XdataBlock b;
+            b.has_id = true;
+            b.id = 0x4C;
+            b.hex = m.hex;
+            b.instrument_name = "EG Radiosonde";
+            b.decoded = rs41::format_eg_decoded(rs41::parse_eg_xdata(m.hex));
+            b.module = i + 1;
+            emit(b, i + 1);
+        }
+    }
+    for (const auto& kv : last) emit(kv.second, 0);
+    if (!unknown.empty()) emit(unknown.back(), 0);
     o << "]";
     return o.str();
 }
@@ -198,6 +268,7 @@ static std::string status_from_rows(const std::vector<rs41::Telemetry>& rows,
       << ",\"batt\":" << json_num(t.batt_v, 2)
       << ",\"has_data\":" << (rows.empty() ? "false" : "true")
       << ",\"source\":\"" << json_escape(source) << "\""
+      << ",\"eg_modules\":" << eg_modules_json(t)
       << ",\"live\":" << (live ? "true" : "false")
       << "}";
     return o.str();

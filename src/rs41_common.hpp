@@ -14,6 +14,7 @@
 // 식별자는 영어, 주석/메시지는 한국어.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -41,6 +42,26 @@ inline constexpr const char* CSV_EXTRA_XDATA_IDS = "xdata_ids";
 // auto_rx 20열 + xdata_ids 뒤에 붙는 EG(0x4C) 변환 열
 inline constexpr const char* CSV_EXTRA_EG =
     "eg_count,eg_battery_v,eg_internal_temp_c,eg_voltage_v,eg_sensor_temp_c";
+// 체인으로 붙인 EG 모듈 1/2/3 각각의 변환 열 (레거시 eg_* 는 1번, 없으면 첫 모듈)
+inline constexpr int kEgModuleCount = 3;
+inline constexpr const char* CSV_EXTRA_EG_MODULES =
+    "eg1_count,eg1_battery_v,eg1_internal_temp_c,eg1_voltage_v,eg1_sensor_temp_c,"
+    "eg2_count,eg2_battery_v,eg2_internal_temp_c,eg2_voltage_v,eg2_sensor_temp_c,"
+    "eg3_count,eg3_battery_v,eg3_internal_temp_c,eg3_voltage_v,eg3_sensor_temp_c";
+
+// 한 프레임의 EG(0x4C) 모듈 하나. index 는 뷰어 탭 번호(1..3).
+struct EgModule {
+    bool has = false;
+    int index = -1;
+    int daisy_index = -1;  // 프레임 2번째 바이트 (4C01 의 01)
+    int count = -1;
+    double battery_v = NAN;
+    double internal_temp_c = NAN;
+    double voltage_v = NAN;
+    double sensor_temp_c = NAN;
+    std::string reserved;
+    std::string hex;
+};
 
 struct Telemetry {
     std::string timestamp;
@@ -76,6 +97,8 @@ struct Telemetry {
     double eg_voltage_v = NAN;
     double eg_sensor_temp_c = NAN;
     std::string eg_reserved;
+    // 체인 모듈 3세트. fill_xdata_fields 가 aux_data 에서 채운다.
+    std::array<EgModule, kEgModuleCount> eg{};
 };
 
 inline std::string trim(std::string s) {
@@ -160,6 +183,56 @@ inline void clear_implausible_gps(Telemetry& t) {
     }
 }
 
+// eg[] 배열에서 레거시 단일 필드(has_eg, eg_*)를 다시 채운다. 1번 모듈 우선, 없으면 첫 유효 모듈.
+inline void apply_legacy_eg_from_modules(Telemetry& t) {
+    t.has_eg = false;
+    t.eg_index = -1;
+    t.eg_count = -1;
+    t.eg_battery_v = NAN;
+    t.eg_internal_temp_c = NAN;
+    t.eg_voltage_v = NAN;
+    t.eg_sensor_temp_c = NAN;
+    t.eg_reserved.clear();
+    const EgModule* m = nullptr;
+    if (t.eg[0].has) m = &t.eg[0];
+    else {
+        for (const auto& x : t.eg) {
+            if (x.has) {
+                m = &x;
+                break;
+            }
+        }
+    }
+    if (!m) return;
+    t.has_eg = true;
+    t.eg_index = m->index;
+    t.eg_count = m->count;
+    t.eg_battery_v = m->battery_v;
+    t.eg_internal_temp_c = m->internal_temp_c;
+    t.eg_voltage_v = m->voltage_v;
+    t.eg_sensor_temp_c = m->sensor_temp_c;
+    t.eg_reserved = m->reserved;
+}
+
+// aux 없이 옛 CSV 의 eg_* 열만 있을 때 모듈 1 로 복원한다.
+inline void legacy_eg_into_module1(Telemetry& t) {
+    if (t.eg[0].has || !t.has_eg) return;
+    t.eg[0].has = true;
+    t.eg[0].index = 1;
+    t.eg[0].daisy_index = (t.eg_index > 0) ? t.eg_index : 1;
+    t.eg[0].count = t.eg_count;
+    t.eg[0].battery_v = t.eg_battery_v;
+    t.eg[0].internal_temp_c = t.eg_internal_temp_c;
+    t.eg[0].voltage_v = t.eg_voltage_v;
+    t.eg[0].sensor_temp_c = t.eg_sensor_temp_c;
+    t.eg[0].reserved = t.eg_reserved;
+}
+
+inline bool eg_module_has_values(const EgModule& m) {
+    return m.has && (std::isfinite(m.battery_v) || std::isfinite(m.internal_temp_c) ||
+                     std::isfinite(m.voltage_v) || std::isfinite(m.sensor_temp_c) || m.count >= 0);
+}
+
 // dst 에 없는 센서/형식 값을 src 에서 채운다 (JSON 에 PTU 가 빠지고 텍스트에는 있을 때, 또는
 // 직전 프레임 값을 잠시 이어 쓸 때). 위치는 복사하지 않는다.
 inline void fill_missing_telemetry(Telemetry& dst, const Telemetry& src) {
@@ -177,6 +250,12 @@ inline void fill_missing_telemetry(Telemetry& dst, const Telemetry& src) {
         dst.burst_timer = src.burst_timer;
         dst.bt_seconds = src.bt_seconds;
     }
+    bool any_eg = false;
+    for (int i = 0; i < kEgModuleCount; ++i) {
+        if (!dst.eg[i].has && src.eg[i].has) dst.eg[i] = src.eg[i];
+        if (dst.eg[i].has) any_eg = true;
+    }
+    if (any_eg) apply_legacy_eg_from_modules(dst);
 }
 
 inline bool looks_sentinel_number(double v, const std::string& kind) {
@@ -340,6 +419,18 @@ inline std::string telemetry_to_csv_line(const Telemetry& t, bool extra_xdata_id
         } else {
             oss << ",,,,,";
         }
+        for (int i = 0; i < kEgModuleCount; ++i) {
+            const auto& m = t.eg[static_cast<size_t>(i)];
+            if (m.has) {
+                oss << "," << m.count
+                    << "," << fmt_num(m.battery_v, 2)
+                    << "," << fmt_num(m.internal_temp_c, 2)
+                    << "," << fmt_num(m.voltage_v, 6)
+                    << "," << fmt_num(m.sensor_temp_c, 2);
+            } else {
+                oss << ",,,,,";
+            }
+        }
     }
     oss << "\n";
     return oss.str();
@@ -352,6 +443,8 @@ inline std::string csv_header_line(bool extra_xdata_ids = true) {
         h += CSV_EXTRA_XDATA_IDS;
         h += ",";
         h += CSV_EXTRA_EG;
+        h += ",";
+        h += CSV_EXTRA_EG_MODULES;
     }
     h += "\n";
     return h;

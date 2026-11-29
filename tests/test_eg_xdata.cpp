@@ -2,8 +2,12 @@
 // samples/eg_xdata_4C01_reference.csv 의 16행과 표시 정밀도로 비교한다.
 
 #include "xdata.hpp"
+#include "rs41_csv.hpp"
+#include "rs41_nogps.hpp"
 
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <fstream>
@@ -155,10 +159,218 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ----- 모듈 3세트 체인 -----
+    auto close = [](double a, double b, double eps) {
+        return std::fabs(a - b) <= eps;
+    };
+    auto hex_of = [](int daisy, int count, int batt_cv, int tint_cc, int32_t adc, int st_cc,
+                     int reserved = 0) {
+        char buf[40];
+        std::snprintf(buf, sizeof(buf), "4C%02X%X%03X%04X%06X%04X%02X", daisy & 0xFF, count & 0xF,
+                      batt_cv & 0xFFF, static_cast<unsigned>(static_cast<uint16_t>(tint_cc)),
+                      static_cast<unsigned>(adc & 0xFFFFFF),
+                      static_cast<unsigned>(static_cast<uint16_t>(st_cc)), reserved & 0xFF);
+        return std::string(buf);
+    };
+    // 모듈1: 참조표 1행 값. 모듈2/3: 깔끔한 합성 값.
+    const std::string h1 = "4C01700CCD67E0D1E90BE700";
+    const int adc2 = static_cast<int>(std::lround(1.0 * 8388608.0 / 2.5));  // 1.0 V
+    const int adc3 = static_cast<int>(std::lround(0.5 * 8388608.0 / 2.5));  // 0.5 V
+    const std::string h2 = hex_of(2, 1, 330, 2150, adc2, 2200, 0);
+    const std::string h3 = hex_of(3, 2, 285, 1800, adc3, 1925, 0xAA);
+    const std::string chained = h1 + "#" + h2 + "#" + h3;
+
+    {
+        rs41::Telemetry t;
+        t.aux_data = chained;
+        rs41::fill_xdata_fields(t);
+        auto chk = [&](const rs41::EgModule& m, int idx, int cnt, double batt, double tint,
+                       double volt, double st, const char* tag) {
+            if (!m.has || m.index != idx) {
+                std::cerr << "FAIL " << tag << " missing/index got has=" << m.has
+                          << " idx=" << m.index << "\n";
+                return false;
+            }
+            bool ok = (m.count == cnt) && close(m.battery_v, batt, 1e-9) &&
+                      close(m.internal_temp_c, tint, 1e-9) && close(m.voltage_v, volt, 5e-7) &&
+                      close(m.sensor_temp_c, st, 1e-9);
+            if (!ok) {
+                std::cerr << "FAIL " << tag << " values batt=" << m.battery_v
+                          << " Tint=" << m.internal_temp_c << " V=" << m.voltage_v
+                          << " Ts=" << m.sensor_temp_c << " cnt=" << m.count << "\n";
+            }
+            return ok;
+        };
+        if (!chk(t.eg[0], 1, 7, 0.12, -129.53, -0.608985, 30.47, "mod1") ||
+            !chk(t.eg[1], 2, 1, 3.30, 21.50, 1.0, 22.00, "mod2") ||
+            !chk(t.eg[2], 3, 2, 2.85, 18.00, 0.5, 19.25, "mod3")) {
+            ++fail;
+        } else if (!t.has_eg || !close(t.eg_battery_v, 0.12, 1e-9)) {
+            std::cerr << "FAIL legacy fields should mirror module 1\n";
+            ++fail;
+        } else {
+            std::cout << "  [OK] 4C01#4C02#4C03 체인 → 모듈 1/2/3 분리\n";
+        }
+        // 모듈 2만 빠진 프레임 (1과 3)
+        t = rs41::Telemetry{};
+        t.aux_data = h1 + "#" + h3;
+        rs41::fill_xdata_fields(t);
+        if (!(t.eg[0].has && !t.eg[1].has && t.eg[2].has && t.eg[2].index == 3 &&
+              close(t.eg[2].battery_v, 2.85, 1e-9))) {
+            std::cerr << "FAIL sparse 1+3 assignment\n";
+            ++fail;
+        } else {
+            std::cout << "  [OK] 4C01#4C03 → 슬롯 1,3 (2는 비어 있음)\n";
+        }
+    }
+
+    // 같은 4C01 이 세 번이면 등장 순서로 1/2/3
+    {
+        // 값을 조금만 바꿔 구분 (배터리만 다름, daisy 는 모두 01)
+        const std::string a = hex_of(1, 1, 100, 1000, 0, 1000, 0);  // 1.00 V batt, 10C
+        const std::string b = hex_of(1, 2, 200, 1100, 0, 1100, 0);
+        const std::string c = hex_of(1, 3, 300, 1200, 0, 1200, 0);
+        rs41::Telemetry t;
+        t.aux_data = a + "#" + b + "#" + c;
+        rs41::fill_xdata_fields(t);
+        if (!(t.eg[0].has && t.eg[1].has && t.eg[2].has && t.eg[0].daisy_index == 1 &&
+              t.eg[1].daisy_index == 1 && close(t.eg[0].battery_v, 1.00, 1e-9) &&
+              close(t.eg[1].battery_v, 2.00, 1e-9) && close(t.eg[2].battery_v, 3.00, 1e-9))) {
+            std::cerr << "FAIL collision fallback order. "
+                      << "b0=" << t.eg[0].battery_v << " b1=" << t.eg[1].battery_v
+                      << " b2=" << t.eg[2].battery_v << "\n";
+            ++fail;
+        } else {
+            std::cout << "  [OK] 동일 4C01 세 블록 → 등장 순서 1/2/3\n";
+        }
+    }
+
+    // 0부터 세는 인덱스 4C00#4C01#4C02
+    {
+        const std::string a = hex_of(0, 1, 110, 1000, 0, 1000, 0);
+        const std::string b = hex_of(1, 1, 220, 1000, 0, 1000, 0);
+        const std::string c = hex_of(2, 1, 330, 1000, 0, 1000, 0);
+        rs41::Telemetry t;
+        t.aux_data = a + "#" + b + "#" + c;
+        rs41::fill_xdata_fields(t);
+        if (!(t.eg[0].has && t.eg[1].has && t.eg[2].has && t.eg[0].daisy_index == 0 &&
+              t.eg[0].index == 1 && close(t.eg[0].battery_v, 1.10, 1e-9) &&
+              close(t.eg[1].battery_v, 2.20, 1e-9) && close(t.eg[2].battery_v, 3.30, 1e-9))) {
+            std::cerr << "FAIL 0-based daisy mapping\n";
+            ++fail;
+        } else {
+            std::cout << "  [OK] 4C00#4C01#4C02 → 0부터 세는 번호를 1/2/3 으로\n";
+        }
+    }
+
+    // rs41mod JSON aux
+    {
+        const std::string js =
+            std::string("{ \"type\": \"RS41\", \"frame\": 2001, \"id\": \"EG3CHAIN\", ") +
+            "\"datetime\": \"2026-11-29T04:00:00.000Z\", \"lat\": 37.5, \"lon\": 127.1, "
+            "\"alt\": 150.0, \"sats\": 8, \"batt\": 2.9, \"temp\": 11.4, \"humidity\": 43.0, "
+            "\"freq\": 405300, \"aux\": \"" +
+            chained + "\" }";
+        rs41::Telemetry t;
+        if (!rs41::telemetry_from_rs41mod_json(js, t)) {
+            std::cerr << "FAIL json parse\n";
+            ++fail;
+        } else {
+            rs41::fill_xdata_fields(t);
+            if (!(t.eg[0].has && t.eg[1].has && t.eg[2].has && close(t.eg[1].voltage_v, 1.0, 5e-7) &&
+                  close(t.eg[2].sensor_temp_c, 19.25, 1e-9))) {
+                std::cerr << "FAIL json aux modules\n";
+                ++fail;
+            } else {
+                std::cout << "  [OK] rs41mod JSON aux 체인\n";
+            }
+        }
+    }
+
+    // rs41mod -vv 텍스트: "# xdata = HEX # HEX # HEX"
+    {
+        rs41::NoGpsTracker tr;
+        std::vector<rs41::Telemetry> done;
+        const std::string frm =
+            "[ 2001] (EG3CHAIN) (2.9 V)  Sun 2026-11-29 04:00:00.000 (W 8)   T=11.4C  RH2=43%";
+        const std::string xd = " # xdata = " + h1 + " # " + h2 + " # " + h3;
+        if (!tr.feed_text(frm, done)) {
+            std::cerr << "FAIL text frame not consumed\n";
+            ++fail;
+        } else if (!tr.feed_text(xd, done)) {
+            std::cerr << "FAIL # xdata line not consumed\n";
+            ++fail;
+        } else {
+            // 다음 프레임이 와야 이전 프레임이 done 으로 나간다. 강제로 한 줄 더.
+            const std::string frm2 =
+                "[ 2002] (EG3CHAIN) (2.9 V)  Sun 2026-11-29 04:00:01.000 (W 8)   T=11.5C  RH2=43%";
+            tr.feed_text(frm2, done);
+            if (done.empty() || done.front().aux_data != chained) {
+                std::cerr << "FAIL text aux got '"
+                          << (done.empty() ? std::string("<none>") : done.front().aux_data)
+                          << "'\n";
+                ++fail;
+            } else {
+                rs41::fill_xdata_fields(done.front());
+                if (!(done.front().eg[2].has && close(done.front().eg[2].battery_v, 2.85, 1e-9))) {
+                    std::cerr << "FAIL text-derived modules\n";
+                    ++fail;
+                } else {
+                    std::cout << "  [OK] rs41mod -vv # xdata = 체인\n";
+                }
+            }
+        }
+    }
+
+    // CSV 왕복: 모듈 열이 맞고, 다시 읽어도 슬롯이 유지된다
+    {
+        rs41::Telemetry t;
+        t.timestamp = "2026-11-29T04:00:00.000Z";
+        t.serial = "EG3CHAIN";
+        t.frame = 2001;
+        t.lat = 37.5;
+        t.lon = 127.1;
+        t.alt = 150;
+        t.temp = 11.4;
+        t.humidity = 43;
+        t.type = "RS41";
+        t.freq_mhz = 405.3;
+        t.sats = 8;
+        t.batt_v = 2.9;
+        t.aux_data = chained;
+        rs41::fill_xdata_fields(t);
+        const std::string path = "/tmp/rs41_eg3_roundtrip.csv";
+        {
+            std::ofstream out(path);
+            out << rs41::csv_header_line();
+            out << rs41::telemetry_to_csv_line(t);
+        }
+        try {
+            const auto load = rs41::load_radiosonde_csv(path);
+            if (load.rows.size() != 1) {
+                std::cerr << "FAIL csv rows " << load.rows.size() << "\n";
+                ++fail;
+            } else {
+                const auto& r = load.rows[0];
+                if (!(r.eg[0].has && r.eg[1].has && r.eg[2].has &&
+                      close(r.eg[0].battery_v, 0.12, 1e-6) && close(r.eg[1].voltage_v, 1.0, 5e-6) &&
+                      close(r.eg[2].sensor_temp_c, 19.25, 1e-6))) {
+                    std::cerr << "FAIL csv roundtrip values\n";
+                    ++fail;
+                } else {
+                    std::cout << "  [OK] CSV 왕복 (eg1_/eg2_/eg3_ 열)\n";
+                }
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "FAIL csv load: " << e.what() << "\n";
+            ++fail;
+        }
+    }
+
     if (fail) {
         std::cerr << "실패한 검사: " << fail << "\n";
         return 1;
     }
-    std::cout << "EG XDATA 16행 + 접두사 변형 모두 통과.\n";
+    std::cout << "EG XDATA 16행 + 접두사 변형 + 3모듈 체인 모두 통과.\n";
     return 0;
 }

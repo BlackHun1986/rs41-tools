@@ -1,7 +1,7 @@
 
 (function () {
   const $ = (s, r) => (r || document).querySelector(s);
-  const state = { flights: [], current: null, data: null, xdataAxis: "alt", xdataOverlay: false, xdataSelected: null, _xdataSig: "" };
+  const state = { flights: [], current: null, data: null, tab: "basic" };
 
   function fmt(v, n, u) {
     if (v === null || v === undefined || Number.isNaN(v)) return "—";
@@ -174,95 +174,229 @@
   }
 
 
-  function xdataLabel(f) {
-    return f.name + (f.unit ? " (" + f.unit + ")" : "");
+
+  const TAB_KEY = "rs41.viewer.tab";
+  const TABS = ["basic", "eg1", "eg2", "eg3", "eg-all", "scanner"];
+  const EG_FIELDS = [
+    { key: "battery_v", name: "배터리", unit: "V", prec: 2 },
+    { key: "internal_temp_c", name: "내부 온도", unit: "°C", prec: 2 },
+    { key: "voltage_v", name: "전압", unit: "V", prec: 6 },
+    { key: "sensor_temp_c", name: "센서 온도", unit: "°C", prec: 2 }
+  ];
+  const EG_COLORS = ["#1f4e8c", "#c0392b", "#1e8449"];
+
+  function validTab(t) { return TABS.indexOf(t) >= 0 ? t : "basic"; }
+
+  function readStoredTab() {
+    const h = (location.hash || "").replace(/^#/, "").trim();
+    if (h === "eg" || h === "egall") return "eg-all";
+    if (h === "scan") return "scanner";
+    if (validTab(h) !== "basic" || h === "basic") {
+      if (h) return validTab(h);
+    }
+    try { return validTab(localStorage.getItem(TAB_KEY) || "basic"); } catch (e) { return "basic"; }
   }
 
-  function renderXdataSection(data) {
-    const fields = data.xdata_fields || [];
-    const sig = fields.map(f => f.key).join(",");
-    if (state._xdataSig !== sig) {
-      state._xdataSig = sig;
-      if (state.xdataSelected == null || ![...state.xdataSelected].some(k => fields.some(f => f.key === k))) {
-        state.xdataSelected = new Set(fields.map(f => f.key));
-      }
-      const box = $("#xdata-field-picks");
-      if (!fields.length) {
-        box.innerHTML = '<span class="empty">변환된 XDATA 필드가 없습니다.</span>';
-      } else {
-        box.innerHTML = fields.map(f => {
-          const on = state.xdataSelected.has(f.key);
-          return '<label class="pick"><input type="checkbox" data-key="' + escapeHtml(f.key) + '"' +
-            (on ? " checked" : "") + "> " + escapeHtml(xdataLabel(f)) + "</label>";
-        }).join("");
-        box.querySelectorAll("input").forEach(inp => {
-          inp.onchange = () => {
-            if (!state.xdataSelected) state.xdataSelected = new Set();
-            if (inp.checked) state.xdataSelected.add(inp.getAttribute("data-key"));
-            else state.xdataSelected.delete(inp.getAttribute("data-key"));
-            if (state.data) drawXdataCharts(state.data);
-          };
-        });
+  function setTab(tab, persist) {
+    tab = validTab(tab);
+    state.tab = tab;
+    document.querySelectorAll(".tabbar [role=tab]").forEach(btn => {
+      const on = btn.getAttribute("data-tab") === tab;
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    document.querySelectorAll(".tab-panel").forEach(p => {
+      p.hidden = p.id !== ("panel-" + tab);
+    });
+    if (persist !== false) {
+      try { localStorage.setItem(TAB_KEY, tab); } catch (e) {}
+      const hash = "#" + tab;
+      if (location.hash !== hash) {
+        if (history.replaceState) history.replaceState(null, "", hash);
+        else location.hash = hash;
       }
     }
-    drawXdataCharts(data);
+    // hidden 캔버스는 크기가 0이라, 보여질 때 다시 그린다.
+    requestAnimationFrame(() => {
+      if (state.data) {
+        if (tab === "basic") renderBasicCharts(state.data);
+        if (tab === "eg1" || tab === "eg2" || tab === "eg3") drawEgModuleCharts(parseInt(tab.slice(2), 10), state.data);
+        if (tab === "eg-all") drawEgAllCharts(state.data);
+      }
+      window.dispatchEvent(new Event("resize"));
+    });
   }
 
-  function drawXdataCharts(data) {
-    const fields = data.xdata_fields || [];
+  function bindTabs() {
+    document.querySelectorAll(".tabbar [role=tab]").forEach(btn => {
+      btn.addEventListener("click", () => setTab(btn.getAttribute("data-tab")));
+    });
+    window.addEventListener("hashchange", () => setTab(readStoredTab(), false));
+  }
+
+  function latestEg(data, idx) {
+    const pts = (data && data.points) || [];
+    for (let i = pts.length - 1; i >= 0; i--) {
+      const mods = pts[i].eg_modules || [];
+      const m = mods[idx - 1];
+      if (m && m.has) return m;
+    }
+    const st = (data && data.status && data.status.eg_modules) || [];
+    const m = st[idx - 1];
+    return (m && m.has) ? m : null;
+  }
+
+  function moduleHasData(data, idx) {
+    if (latestEg(data, idx)) return true;
+    const pts = (data && data.points) || [];
+    return pts.some(p => p.eg_modules && p.eg_modules[idx - 1] && p.eg_modules[idx - 1].has);
+  }
+
+  function renderEgModule(idx, data) {
+    const panel = document.getElementById("panel-eg" + idx);
+    if (!panel) return;
+    const has = moduleHasData(data, idx);
+    if (!has) {
+      panel.innerHTML = '<div class="eg-empty">데이터 없음 — EG 모듈 ' + idx + ' 신호가 아직 없습니다</div>';
+      return;
+    }
+    const last = latestEg(data, idx) || {};
+    const daisy = (last.daisy_index != null) ? last.daisy_index : idx;
+    let html = '<h2 class="eg-head">EG 모듈 ' + idx + '</h2>';
+    html += '<div class="eg-sub">XDATA 기기 0x4C · 데이지체인 번호 ' + daisy + (last.count != null ? ' · 카운트 ' + last.count : "") + '</div>';
+    html += '<div class="status-grid">';
+    EG_FIELDS.forEach(f => {
+      html += '<div class="stat"><div class="k">' + f.name + (f.unit ? " (" + f.unit + ")" : "") +
+        '</div><div class="v">' + fmt(last[f.key], f.prec, f.unit) + "</div></div>";
+    });
+    html += "</div>";
+    html += '<section class="card"><h2>시간 추이</h2><div class="trend-grid">';
+    EG_FIELDS.forEach((f, i) => {
+      html += '<div class="trend"><h3>' + f.name + (f.unit ? " (" + f.unit + ")" : "") +
+        '</h3><canvas id="c-eg' + idx + '-' + i + '"></canvas></div>';
+    });
+    html += "</div></section>";
+    html += '<section class="card"><h2>최근 값</h2><div class="table-wrap"><table class="eg-table"><thead><tr>';
+    html += "<th>시각</th><th>프레임</th><th>카운트</th>";
+    EG_FIELDS.forEach(f => { html += "<th>" + f.name + (f.unit ? " (" + f.unit + ")" : "") + "</th>"; });
+    html += "</tr></thead><tbody>";
+    const pts = (data.points || []).filter(p => p.eg_modules && p.eg_modules[idx - 1] && p.eg_modules[idx - 1].has);
+    const recent = pts.slice(-40).reverse();
+    if (!recent.length) {
+      html += '<tr><td colspan="7" class="empty">값이 아직 없습니다.</td></tr>';
+    } else {
+      recent.forEach(p => {
+        const m = p.eg_modules[idx - 1];
+        html += "<tr><td>" + escapeHtml(p.timestamp || "") + "</td><td>" + (p.frame != null ? p.frame : "") +
+          "</td><td>" + (m.count != null ? m.count : "—") + "</td>";
+        EG_FIELDS.forEach(f => { html += "<td>" + fmt(m[f.key], f.prec) + "</td>"; });
+        html += "</tr>";
+      });
+    }
+    html += "</tbody></table></div></section>";
+    panel.innerHTML = html;
+    if (state.tab === "eg" + idx) drawEgModuleCharts(idx, data);
+  }
+
+  function drawEgModuleCharts(idx, data) {
+    const pts = data.points || [];
+    EG_FIELDS.forEach((f, i) => {
+      const cv = document.getElementById("c-eg" + idx + "-" + i);
+      if (!cv) return;
+      const series = pts.filter(p => p.eg_modules && p.eg_modules[idx - 1] && p.eg_modules[idx - 1].has &&
+        Number.isFinite(p.eg_modules[idx - 1][f.key]) && Number.isFinite(unixOf(p.timestamp)))
+        .map(p => ({ x: unixOf(p.timestamp), y: p.eg_modules[idx - 1][f.key] }));
+      drawChart(cv, series, { xlabel: "시각 (UTC)", xTime: true, colors: [EG_COLORS[(idx - 1) % 3]], emptyText: "아직 값 없음" });
+    });
+  }
+
+  function renderEgAll(data) {
+    const panel = document.getElementById("panel-eg-all");
+    if (!panel) return;
+    const present = [1, 2, 3].filter(i => moduleHasData(data, i));
+    if (!present.length) {
+      panel.innerHTML = '<div class="eg-empty">데이터 없음 — EG 모듈 신호가 아직 없습니다</div>';
+      return;
+    }
+    let html = '<h2 class="eg-head">전체 EG 비교</h2>';
+    html += '<div class="eg-sub">모듈 ' + present.join(", ") + " 의 같은 항목을 겹쳐 봅니다.</div>";
+    html += '<section class="card"><h2>최신 값</h2><div class="table-wrap"><table class="eg-compare"><thead><tr><th>항목</th>';
+    present.forEach(i => { html += "<th>EG " + i + "</th>"; });
+    html += "</tr></thead><tbody>";
+    html += "<tr><td>데이지체인 번호</td>";
+    present.forEach(i => {
+      const m = latestEg(data, i) || {};
+      html += "<td>" + (m.daisy_index != null ? m.daisy_index : "—") + "</td>";
+    });
+    html += "</tr>";
+    EG_FIELDS.forEach(f => {
+      html += "<tr><td>" + f.name + (f.unit ? " (" + f.unit + ")" : "") + "</td>";
+      present.forEach(i => {
+        const m = latestEg(data, i) || {};
+        html += "<td>" + fmt(m[f.key], f.prec, f.unit) + "</td>";
+      });
+      html += "</tr>";
+    });
+    html += "</tbody></table></div></section>";
+    html += '<section class="card"><h2>시간 추이 (겹쳐 보기)</h2><div class="trend-grid">';
+    EG_FIELDS.forEach((f, i) => {
+      html += '<div class="trend"><h3>' + f.name + (f.unit ? " (" + f.unit + ")" : "") +
+        '</h3><canvas id="c-egall-' + i + '"></canvas></div>';
+    });
+    html += "</div></section>";
+    panel.innerHTML = html;
+    if (state.tab === "eg-all") drawEgAllCharts(data);
+  }
+
+  function drawEgAllCharts(data) {
+    const pts = data.points || [];
+    EG_FIELDS.forEach((f, i) => {
+      const cv = document.getElementById("c-egall-" + i);
+      if (!cv) return;
+      const multi = [1, 2, 3].map(idx => ({
+        label: "EG " + idx,
+        color: EG_COLORS[idx - 1],
+        points: pts.filter(p => p.eg_modules && p.eg_modules[idx - 1] && p.eg_modules[idx - 1].has &&
+          Number.isFinite(p.eg_modules[idx - 1][f.key]) && Number.isFinite(unixOf(p.timestamp)))
+          .map(p => ({ x: unixOf(p.timestamp), y: p.eg_modules[idx - 1][f.key] }))
+      })).filter(s => s.points.length);
+      if (!multi.length) {
+        drawChart(cv, [], { emptyText: "아직 값 없음" });
+        return;
+      }
+      drawChart(cv, multi, { xlabel: "시각 (UTC)", xTime: true, overlay: true, legend: true, emptyText: "아직 값 없음" });
+    });
+  }
+
+  function renderEgPanels(data) {
+    renderEgModule(1, data);
+    renderEgModule(2, data);
+    renderEgModule(3, data);
+    renderEgAll(data);
+  }
+
+  function renderBasicCharts(data) {
+    const st = data.status || {};
     const pts = data.points || [];
     const ib = burstIndex(pts);
-    const grid = $("#xdata-chart-grid");
-    if (!fields.length) {
-      grid.innerHTML = '<div class="empty">이 비행에는 변환된 XDATA 값이 없습니다.</div>';
-      return;
-    }
-    const picked = fields.filter(f => !state.xdataSelected || state.xdataSelected.has(f.key));
-    if (!picked.length) {
-      grid.innerHTML = '<div class="empty">그래프에 표시할 필드를 선택하세요.</div>';
-      return;
-    }
-    const vsTime = state.xdataAxis === "time";
-    const colors = ["#1f4e8c", "#c0392b", "#1e8449", "#8e44ad", "#d35400", "#148f77"];
-    const seriesFor = (field) => pts
-      .filter(p => p.xdata && Number.isFinite(p.xdata[field.key]) &&
-        (vsTime ? Number.isFinite(unixOf(p.timestamp)) : Number.isFinite(p.alt)))
-      .map((p, i, arr) => {
-        const idx = pts.indexOf(p);
-        return vsTime
-          ? { x: unixOf(p.timestamp), y: p.xdata[field.key], down: idx > ib }
-          : { x: p.xdata[field.key], y: p.alt, down: idx > ib };
-      });
-    if (state.xdataOverlay) {
-      grid.className = "xdata-grid overlay";
-      grid.innerHTML = '<canvas id="c-xdata-overlay"></canvas>';
-      const multi = picked.map((f, i) => ({
-        points: seriesFor(f),
-        color: colors[i % colors.length],
-        label: xdataLabel(f)
-      }));
-      drawChart($("#c-xdata-overlay"), multi, {
-        xlabel: vsTime ? "시각 (UTC)" : "XDATA 변환값",
-        yMin0: !vsTime,
-        xTime: vsTime,
-        overlay: true,
-        legend: true
-      });
-    } else {
-      grid.className = "xdata-grid";
-      grid.innerHTML = picked.map((f, i) =>
-        '<div class="xdata-panel"><h3>' + escapeHtml(xdataLabel(f)) +
-        '</h3><canvas id="c-xdata-' + i + '"></canvas></div>').join("");
-      picked.forEach((f, i) => {
-        drawChart($("#c-xdata-" + i), seriesFor(f), {
-          xlabel: vsTime ? "시각 (UTC)" : xdataLabel(f),
-          yMin0: !vsTime,
-          xTime: vsTime,
-          split: true,
-          colors: [colors[i % colors.length], "#d35400"]
-        });
-      });
-    }
+    const noAlt = state.nogps ? "GPS 없음 — 고도 데이터 없음" : "데이터 없음";
+    const tseries = pts.filter(p => Number.isFinite(p.temp) && Number.isFinite(p.alt))
+      .map(p => ({ x: p.temp, y: p.alt, down: pts.indexOf(p) > ib }));
+    const hseries = pts.filter(p => Number.isFinite(p.humidity) && Number.isFinite(p.alt))
+      .map(p => ({ x: p.humidity, y: p.alt, down: pts.indexOf(p) > ib }));
+    const aseries = pts.filter(p => Number.isFinite(p.alt) && Number.isFinite(unixOf(p.timestamp)))
+      .map(p => ({ x: unixOf(p.timestamp), y: p.alt, down: pts.indexOf(p) > ib }));
+    const cTemp = $("#c-temp"), cHum = $("#c-hum"), cTime = $("#c-time"), cMap = $("#c-map");
+    if (!cTemp) return;
+    drawChart(cTemp, tseries, { xlabel: "온도 (°C)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
+    drawChart(cHum, hseries, { xlabel: "상대습도 (%)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
+    drawChart(cTime, aseries, { xlabel: "시각 (UTC)", yMin0: true, xTime: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
+    drawMap(cMap, pts, state.nogps ? "GPS 없음 — 위치 데이터 없음" : "위치 데이터 없음");
+    const trend = (key) => pts.filter(p => Number.isFinite(p[key]) && Number.isFinite(unixOf(p.timestamp)))
+      .map(p => ({ x: unixOf(p.timestamp), y: p[key] }));
+    const tOpts = (label) => ({ xlabel: label, xTime: true, colors: ["#1f4e8c"], emptyText: "아직 값 없음" });
+    drawChart($("#c-t-time"), trend("temp"), tOpts("시각 (UTC)"));
+    drawChart($("#c-rh-time"), trend("humidity"), tOpts("시각 (UTC)"));
+    drawChart($("#c-batt-time"), trend("batt"), tOpts("시각 (UTC)"));
   }
 
   function render(data) {
@@ -316,36 +450,10 @@
       osm.style.visibility = "hidden";
     }
 
+    renderBasicCharts(data);
+    renderEgPanels(data);
+
     const pts = data.points || [];
-    const ib = burstIndex(pts);
-    const tseries = pts.filter(p => Number.isFinite(p.temp) && Number.isFinite(p.alt))
-      .map((p, i) => ({ x: p.temp, y: p.alt, down: pts.indexOf(p) > ib }));
-    const hseries = pts.filter(p => Number.isFinite(p.humidity) && Number.isFinite(p.alt))
-      .map(p => ({ x: p.humidity, y: p.alt, down: pts.indexOf(p) > ib }));
-    const aseries = pts.filter(p => Number.isFinite(p.alt) && Number.isFinite(unixOf(p.timestamp)))
-      .map(p => ({ x: unixOf(p.timestamp), y: p.alt, down: pts.indexOf(p) > ib }));
-    const noAlt = state.nogps ? "GPS 없음 — 고도 데이터 없음" : "데이터 없음";
-    drawChart($("#c-temp"), tseries, { xlabel: "온도 (°C)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
-    drawChart($("#c-hum"), hseries, { xlabel: "상대습도 (%)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
-    drawChart($("#c-time"), aseries, { xlabel: "시각 (UTC)", yMin0: true, xTime: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
-    drawMap($("#c-map"), pts, state.nogps ? "GPS 없음 — 위치 데이터 없음" : "위치 데이터 없음");
-    // GPS/고도와 무관한 시간 추이: 온도 / 습도 / 배터리
-    const trend = (key) => pts.filter(p => Number.isFinite(p[key]) && Number.isFinite(unixOf(p.timestamp)))
-      .map(p => ({ x: unixOf(p.timestamp), y: p[key] }));
-    const tOpts = (label) => ({ xlabel: label, xTime: true, colors: ["#1f4e8c"], emptyText: "아직 값 없음" });
-    drawChart($("#c-t-time"), trend("temp"), tOpts("시각 (UTC)"));
-    drawChart($("#c-rh-time"), trend("humidity"), tOpts("시각 (UTC)"));
-    drawChart($("#c-batt-time"), trend("batt"), tOpts("시각 (UTC)"));
-    renderXdataSection(data);
-
-    const xd = data.xdata || [];
-    const box = $("#xdata");
-    if (!xd.length) box.innerHTML = '<div class="empty">이 비행에서 XDATA 가 없습니다.</div>';
-    else box.innerHTML = xd.map(b =>
-      '<div class="item"><div class="id">' + escapeHtml(b.id) + "  " + escapeHtml(b.name) +
-      '</div><div>' + escapeHtml(b.decoded || "") + '</div><div class="hex">' + escapeHtml(b.hex) +
-      "</div></div>").join("");
-
     const tb = $("#frames");
     const recent = pts.slice(-40).reverse();
     tb.innerHTML = recent.map(p =>
@@ -401,6 +509,8 @@
   }
 
   async function boot() {
+    bindTabs();
+    setTab(readStoredTab(), false);
     const params = new URLSearchParams(window.location.search);
     const staticMode = params.get("static") === "1";
     if (params.get("file")) state.current = params.get("file");

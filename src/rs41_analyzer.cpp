@@ -292,6 +292,16 @@ LoadResult load_csv(const std::string& path) {
         rs41::apply_sentinel_fields(t);
         if (!t.aux_data.empty()) {
             rs41::fill_xdata_fields(t);
+        } else {
+            bool any = false;
+            for (auto& m : t.eg) {
+                if (m.has) {
+                    any = true;
+                    if (m.index < 1) m.index = 1;
+                }
+            }
+            if (any) rs41::apply_legacy_eg_from_modules(t);
+            else rs41::legacy_eg_into_module1(t);
         }
         if (!rs41::valid_alt(t.alt) && !rs41::valid_temp(t.temp) && t.timestamp.empty() &&
             t.serial.empty()) {
@@ -1041,16 +1051,27 @@ bool write_xdata_dump(const std::string& path, const std::vector<Telemetry>& row
         if (!file) return false;
         os = &file;
     }
-    *os << "timestamp,frame,alt,instrument_id,instrument_name,raw_hex,decoded,"
+    *os << "timestamp,frame,alt,instrument_id,module,instrument_name,raw_hex,decoded,"
            "eg_count,eg_battery_v,eg_internal_temp_c,eg_voltage_v,eg_sensor_temp_c,eg_reserved\n";
     int n = 0;
     for (const auto& r : rows) {
         auto blocks = rs41::parse_xdata(r.aux_data);
+        const auto mods = rs41::assign_eg_modules(blocks);
+        std::map<std::string, int> hex_mod;
+        for (const auto& m : mods) {
+            if (m.has && !m.hex.empty()) hex_mod[m.hex] = m.index;
+        }
         for (const auto& b : blocks) {
+            int module = 0;
+            if (b.has_id && b.id == 0x4C) {
+                auto it = hex_mod.find(b.hex);
+                if (it != hex_mod.end()) module = it->second;
+            }
             *os << rs41::csv_escape(r.timestamp) << ","
                 << r.frame << ","
                 << rs41::fmt_num(r.alt, 1, "") << ","
                 << (b.has_id ? rs41::format_id_hex(b.id) : "") << ","
+                << (module > 0 ? std::to_string(module) : "") << ","
                 << rs41::csv_escape(b.instrument_name) << ","
                 << rs41::csv_escape(b.hex) << ","
                 << rs41::csv_escape(b.decoded);

@@ -79,6 +79,18 @@ inline int map_column_name(const std::string& raw) {
     if (n == "eg_internal_temp_c" || n == "eg_internal_temp") return 23;
     if (n == "eg_voltage_v" || n == "eg_voltage") return 24;
     if (n == "eg_sensor_temp_c" || n == "eg_sensor_temp") return 25;
+    // eg{1,2,3}_*  → 26 + (module-1)*5 + field
+    if (n.size() >= 5 && n[0] == 'e' && n[1] == 'g' && n[2] >= '1' && n[2] <= '3' && n[3] == '_') {
+        const int mod = n[2] - '1';
+        const std::string rest = n.substr(4);
+        int field = -1;
+        if (rest == "count") field = 0;
+        else if (rest == "battery_v" || rest == "battery") field = 1;
+        else if (rest == "internal_temp_c" || rest == "internal_temp") field = 2;
+        else if (rest == "voltage_v" || rest == "voltage") field = 3;
+        else if (rest == "sensor_temp_c" || rest == "sensor_temp") field = 4;
+        if (field >= 0) return 26 + mod * 5 + field;
+    }
     return -1;
 }
 
@@ -113,7 +125,24 @@ inline void assign_field(Telemetry& t, int field, const std::string& raw) {
         case 23: if (auto v = as_d()) { t.eg_internal_temp_c = *v; t.has_eg = true; } break;
         case 24: if (auto v = as_d()) { t.eg_voltage_v = *v; t.has_eg = true; } break;
         case 25: if (auto v = as_d()) { t.eg_sensor_temp_c = *v; t.has_eg = true; } break;
-        default: break;
+        default: {
+            if (field >= 26 && field < 26 + kEgModuleCount * 5) {
+                const int mod = (field - 26) / 5;
+                const int sub = (field - 26) % 5;
+                auto& m = t.eg[static_cast<size_t>(mod)];
+                m.index = mod + 1;
+                if (sub == 0) {
+                    if (auto v = as_i()) { m.count = *v; m.has = true; }
+                } else if (auto v = as_d()) {
+                    if (sub == 1) m.battery_v = *v;
+                    else if (sub == 2) m.internal_temp_c = *v;
+                    else if (sub == 3) m.voltage_v = *v;
+                    else if (sub == 4) m.sensor_temp_c = *v;
+                    m.has = true;
+                }
+            }
+            break;
+        }
     }
 }
 
@@ -218,6 +247,18 @@ inline CsvLoad load_radiosonde_csv(const std::string& path) {
         t.gps_valid = plausible_gps_fix(t);
         if (!t.gps_valid) clear_implausible_gps(t);
         if (!t.aux_data.empty()) fill_xdata_fields(t);
+        else {
+            // aux 없이 eg1_* / 레거시 열만 있는 로그
+            bool any = false;
+            for (auto& m : t.eg) {
+                if (m.has) {
+                    any = true;
+                    if (m.index < 1) m.index = 1;
+                }
+            }
+            if (any) apply_legacy_eg_from_modules(t);
+            else legacy_eg_into_module1(t);
+        }
         if (!valid_alt(t.alt) && !valid_temp(t.temp) && t.timestamp.empty() && t.serial.empty()) {
             ++result.skipped;
             continue;

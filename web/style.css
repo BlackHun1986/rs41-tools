@@ -135,3 +135,68 @@ tr.nogps td { color: #7a3b00; }
 .scanner .tune-btn { margin-top: 0; padding: 4px 10px; font-size: 12px; }
 .scanner .tag { font-size: 11px; color: var(--accent2); font-weight: 700; margin-left: 6px; }
 .scan-note { color: var(--muted); font-size: 11px; padding: 6px 0 4px; }
+
+/* 상단 탭 막대 (모바일 큰 터치 영역, 가로 스크롤) */
+.tabbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  display: flex;
+  gap: 6px;
+  padding: 8px 12px;
+  background: #152033;
+  border-bottom: 1px solid #0d1624;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+.tabbar button {
+  flex: 1 0 auto;
+  min-height: 48px;
+  min-width: 76px;
+  padding: 10px 16px;
+  border: 0;
+  border-radius: 10px;
+  background: #2a3a52;
+  color: #e8eef6;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -.02em;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.tabbar button:hover { background: #364866; }
+.tabbar button[aria-selected="true"] {
+  background: #fff;
+  color: #152033;
+}
+.tabbar button:focus-visible {
+  outline: 2px solid #7eb0ff;
+  outline-offset: 2px;
+}
+.tab-panel[hidden] { display: none !important; }
+.tab-panel { display: flex; flex-direction: column; gap: 16px; }
+
+.eg-empty {
+  background: var(--card);
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  padding: 28px 18px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 16px;
+  font-weight: 600;
+}
+.eg-head { margin: 0; font-size: 18px; font-weight: 800; }
+.eg-sub { color: var(--muted); font-size: 12px; margin-top: -8px; }
+.eg-table th, .eg-table td { font-variant-numeric: tabular-nums; }
+.eg-compare { width: 100%; }
+.eg-compare th { text-align: right; }
+.eg-compare th:first-child, .eg-compare td:first-child { text-align: left; }
+@media (max-width: 980px) {
+  header { padding: 10px 14px; }
+  header h1 { font-size: 17px; }
+  .tabbar { padding: 8px; }
+  .tabbar button { min-width: 68px; font-size: 14px; }
+}

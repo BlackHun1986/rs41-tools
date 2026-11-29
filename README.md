@@ -187,7 +187,7 @@ RS41 은 프레임의 **0x7E AUX 블록**(위치 0x12B, 가변 길이 + CRC16)�
 
 내장 `EgXdataDecoder` 가 이 ID 를 변환합니다. 입력은 `xdata=4C01` + 본문 20헥스이거나, 접두사 없는 `4C01...` 입니다(대소문자 무시).
 
-본문 배치(`phy_uart_parser.c` 의 `send_EG_Data()`, 참조표 `samples/eg_xdata_4C01_reference.csv`):
+본문 배치(`phy_uart_parser.c` 의 `send_EG_Data()`, 참조표 `samples/eg_xdata_4C01_reference.csv`). 모듈 3세트 합성 로그는 `samples/sample_eg3_flight.csv` 입니다:
 
 | 필드 | 헥스 자리 | 변환 |
 | --- | --- | --- |
@@ -198,7 +198,9 @@ RS41 은 프레임의 **0x7E AUX 블록**(위치 0x12B, 가변 길이 + CRC16)�
 | sensor_temp (°C) | 4 | int16 signed / 100. **센서 보드 온도**이지 습도가 아닙니다 |
 | reserved | 2 | 원시 헥스 |
 
-수신기 실시간 줄에 변환값이 나오고, CSV 에는 `eg_count,eg_battery_v,eg_internal_temp_c,eg_voltage_v,eg_sensor_temp_c` 열이 붙습니다. 분석기 요약에는 각 변환 필드의 최소/최대가 나옵니다.
+수신기 실시간 줄에 변환값이 나오고, CSV 에는 레거시 열 `eg_count,eg_battery_v,eg_internal_temp_c,eg_voltage_v,eg_sensor_temp_c`(1번 모듈, 없으면 첫 모듈)와 모듈별 열 `eg1_*` / `eg2_*` / `eg3_*` 가 붙습니다. 분석기 요약에는 각 변환 필드의 최소/최대가 나옵니다.
+
+여러 EG 모듈을 데이지체인으로 붙이면 rs41mod 는 `aux`/`# xdata =` 에 블록을 `#` 로 이어 줍니다(예: `4C01…#4C02…#4C03…`). 두 번째 바이트가 기기 번호입니다(`4C01`/`4C02`/`4C03` → 모듈 1/2/3). 번호가 모두 같거나 범위를 벗어나면 등장 순서대로 1/2/3 에 넣습니다. 웹 뷰어는 상단 탭 **기본 / EG 1 / EG 2 / EG 3 / 전체 EG / 스캐너** 로 나눠 보여 줍니다.
 
 XDATA 그래프는 기본으로 만들어집니다(변환값이 있는 경우). 제목은 **XDATA (변환값)** 이며, 변환기가 내놓은 각 숫자 필드(배터리, 내부 온도, 전압, 센서 온도)를 **고도**와 **시간**에 대해 다중 패널 SVG(`*_xdata.svg`)로 저장합니다. `--xdata-field battery_v` 처럼 필드 이름을 주면 터미널 ASCII 그래프도 그립니다. `--no-xdata-plot` 으로 SVG 를 끌 수 있습니다. 변환기가 없는 기기 ID 는 `--raw-xdata-plot` 으로 원시 바이트 폴백 그래프를 넣을 수 있고, 변환값이 전혀 없으면 이 폴백이 기본으로 쓰입니다.
 

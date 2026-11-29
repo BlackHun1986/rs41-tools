@@ -31,6 +31,8 @@ namespace rs41 {
 struct XdataBlock {
     bool has_id = false;
     uint8_t id = 0;
+    int instrument_number = -1;   // 2번째 바이트 (기기 번호 / 데이지체인 인덱스)
+    int module = 0;               // EG 모듈 슬롯 1..3 (할당 후), 그 외 0
     std::string hex;              // 한 블록의 원시 헥스(구분자 없음)
     std::string instrument_name;  // 알려진 기기 이름 또는 "unknown"
     std::string decoded;          // 변환기 결과. 없으면 원시 헥스
@@ -211,6 +213,11 @@ inline std::vector<XdataBlock> parse_xdata(const std::string& aux_raw) {
         if (auto id = parse_instrument_id(hex)) {
             b.has_id = true;
             b.id = *id;
+            if (hex.size() >= 4) {
+                const int hi = hex_nibble(hex[2]);
+                const int lo = hex_nibble(hex[3]);
+                if (hi >= 0 && lo >= 0) b.instrument_number = (hi << 4) | lo;
+            }
             b.instrument_name = instrument_name_for_id(*id);
             if (const XdataDecoder* d = reg.find(*id)) {
                 b.instrument_name = d->name();
@@ -391,6 +398,61 @@ inline bool register_builtin_xdata_decoders() {
 
 inline const bool kBuiltinXdataDecoders = register_builtin_xdata_decoders();
 
+inline EgModule eg_module_from(const EgXdata& e, int index) {
+    EgModule m;
+    if (!e.ok) return m;
+    m.has = true;
+    m.index = index;
+    m.daisy_index = e.daisy_index;
+    m.count = e.count;
+    m.battery_v = e.battery_v;
+    m.internal_temp_c = e.internal_temp_c;
+    m.voltage_v = e.voltage_v;
+    m.sensor_temp_c = e.sensor_temp_c;
+    m.reserved = e.reserved;
+    m.hex = e.hex;
+    return m;
+}
+
+// 한 프레임의 0x4C 블록들을 모듈 1/2/3 슬롯에 넣는다.
+// 구분: 2번째 바이트(daisy_index, 예: 4C01/4C02/4C03).
+//   - 값이 모두 다르고 1..3 이면 그 번호를 슬롯으로 쓴다.
+//   - 값이 모두 다르고 0..2 이면 0을 1번으로 보고 +1 한다 (0부터 세는 펌웨어 가정).
+//   - 겹치거나 범위를 벗어나면 등장 순서대로 1, 2, 3 에 넣는다.
+inline std::array<EgModule, kEgModuleCount> assign_eg_modules(const std::vector<XdataBlock>& blocks) {
+    std::vector<EgXdata> raw;
+    raw.reserve(blocks.size());
+    for (const auto& b : blocks) {
+        if (!b.has_id || b.id != 0x4C) continue;
+        const EgXdata e = parse_eg_xdata(b.hex);
+        if (e.ok) raw.push_back(e);
+    }
+    std::array<EgModule, kEgModuleCount> out{};
+    if (raw.empty()) return out;
+
+    auto unique_in = [&](int lo, int hi) -> bool {
+        bool seen[kEgModuleCount] = {};
+        for (const auto& e : raw) {
+            if (e.daisy_index < lo || e.daisy_index > hi) return false;
+            const int slot = e.daisy_index - lo;
+            if (seen[slot]) return false;
+            seen[slot] = true;
+        }
+        return true;
+    };
+
+    if (unique_in(1, kEgModuleCount)) {
+        for (const auto& e : raw) out[static_cast<size_t>(e.daisy_index - 1)] = eg_module_from(e, e.daisy_index);
+    } else if (unique_in(0, kEgModuleCount - 1)) {
+        for (const auto& e : raw) out[static_cast<size_t>(e.daisy_index)] = eg_module_from(e, e.daisy_index + 1);
+    } else {
+        for (size_t i = 0; i < raw.size() && i < static_cast<size_t>(kEgModuleCount); ++i) {
+            out[i] = eg_module_from(raw[i], static_cast<int>(i + 1));
+        }
+    }
+    return out;
+}
+
 inline void apply_eg_fields(Telemetry& t, const EgXdata& e) {
     if (!e.ok) return;
     t.has_eg = true;
@@ -406,20 +468,18 @@ inline void apply_eg_fields(Telemetry& t, const EgXdata& e) {
 inline void fill_xdata_fields(Telemetry& t) {
     const auto blocks = parse_xdata(t.aux_data);
     t.xdata_ids = xdata_ids_column(blocks);
-    // 여러 블록이면 마지막 EG(0x4C) 값을 채운다.
-    t.has_eg = false;
-    for (const auto& b : blocks) {
-        if (b.has_id && b.id == 0x4C) apply_eg_fields(t, parse_eg_xdata(b.hex));
-    }
+    t.eg = assign_eg_modules(blocks);
+    apply_legacy_eg_from_modules(t);
     // aux 가 비어 있고 원본 문자열이 다른 필드에 온 경우는 호출 측에서 parse_eg_xdata 를 쓴다.
 }
 
 // 한 비행에서 변환기가 내보낸 숫자 시계열. 분석기 SVG/ASCII 와 웹 API 가 공유한다.
 struct XdataFieldSeries {
     uint8_t instrument_id = 0;
+    int module = 0;        // EG 모듈 1..3, 없으면 0
     std::string instrument_name;
     std::string key;       // battery_v
-    std::string id_key;    // 0x4C.battery_v
+    std::string id_key;    // 0x4C.1.battery_v 또는 0x4C.battery_v
     std::string name;
     std::string unit;
     int precision = 3;
@@ -483,17 +543,21 @@ inline size_t burst_index_of(const std::vector<Telemetry>& rows) {
 inline void append_field_point(std::map<std::string, XdataFieldSeries>& m,
                                std::vector<std::string>& order,
                                uint8_t id, const std::string& inst_name,
-                               const XdataField& f, const Telemetry& r, size_t i, size_t ib) {
+                               const XdataField& f, const Telemetry& r, size_t i, size_t ib,
+                               int module = 0) {
     if (!f.valid || !std::isfinite(f.value)) return;
-    const std::string ik = format_id_hex(id) + "." + f.key;
+    const std::string ik = (module > 0)
+                               ? format_id_hex(id) + "." + std::to_string(module) + "." + f.key
+                               : format_id_hex(id) + "." + f.key;
     auto it = m.find(ik);
     if (it == m.end()) {
         XdataFieldSeries s;
         s.instrument_id = id;
+        s.module = module;
         s.instrument_name = inst_name;
         s.key = f.key;
         s.id_key = ik;
-        s.name = f.name;
+        s.name = (module > 0) ? ("EG " + std::to_string(module) + " " + f.name) : f.name;
         s.unit = f.unit;
         s.precision = f.precision;
         m.emplace(ik, std::move(s));
@@ -515,10 +579,20 @@ inline std::vector<XdataFieldSeries> collect_decoded_series(const std::vector<Te
     const size_t ib = burst_index_of(rows);
     for (size_t i = 0; i < rows.size(); ++i) {
         const auto& r = rows[i];
-        for (const auto& b : parse_xdata(r.aux_data)) {
-            if (!b.has_id) continue;
+        const auto blocks = parse_xdata(r.aux_data);
+        const auto mods = assign_eg_modules(blocks);
+        for (const auto& b : blocks) {
+            if (!b.has_id || b.id == 0x4C) continue;
             for (const auto& f : decoded_fields_for_hex(b.hex)) {
-                append_field_point(m, order, b.id, b.instrument_name, f, r, i, ib);
+                append_field_point(m, order, b.id, b.instrument_name, f, r, i, ib, 0);
+            }
+        }
+        for (int mi = 0; mi < kEgModuleCount; ++mi) {
+            const auto& mod = mods[static_cast<size_t>(mi)];
+            if (!mod.has) continue;
+            const std::string inst = "EG Radiosonde";
+            for (const auto& f : decoded_fields_for_hex(mod.hex)) {
+                append_field_point(m, order, 0x4C, inst, f, r, i, ib, mi + 1);
             }
         }
     }
@@ -556,11 +630,25 @@ inline const XdataFieldSeries* find_series(const std::vector<XdataFieldSeries>& 
     const std::string q = to_lower(trim(query));
     if (q.empty()) return nullptr;
     // 별칭: eg_battery_v -> battery_v, 0x4c.battery_v
+    //       eg2_battery_v / eg_2_battery_v / 0x4c.2.battery_v -> 모듈 2
     std::string alias = q;
+    int want_mod = 0;
     if (alias.rfind("eg_", 0) == 0) alias = alias.substr(3);
+    if (alias.size() >= 2 && alias[0] == 'e' && alias[1] == 'g' && alias.size() > 2 &&
+        std::isdigit(static_cast<unsigned char>(alias[2]))) {
+        want_mod = alias[2] - '0';
+        size_t skip = 3;
+        if (skip < alias.size() && (alias[skip] == '_' || alias[skip] == '.')) ++skip;
+        alias = alias.substr(skip);
+    } else if (alias.size() >= 2 && std::isdigit(static_cast<unsigned char>(alias[0])) &&
+               (alias[1] == '_' || alias[1] == '.')) {
+        want_mod = alias[0] - '0';
+        alias = alias.substr(2);
+    }
     for (const auto& s : series) {
         const std::string k = to_lower(s.key);
         const std::string ik = to_lower(s.id_key);
+        if (want_mod > 0 && s.module != want_mod) continue;
         if (q == k || q == ik || alias == k || alias == ik) return &s;
         if (q == to_lower(s.name)) return &s;
     }
