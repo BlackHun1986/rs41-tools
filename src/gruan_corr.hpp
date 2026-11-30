@@ -43,6 +43,7 @@ struct Config {
     double albedo = 0.3;         // gruan_albedo (effective surface + cloud reflectance)
     double v_min_ms = 1.5;       // ventilation floor (pre-launch / float)
     bool rh_timelag = true;      // gruan_rh_timelag=1|0
+    bool display = false;        // gruan_display=1|0 : 뷰어에 보정선/상태/버튼 표시 (기본 숨김, 계산·저장은 계속)
 };
 
 inline Config& global_config() {
@@ -59,6 +60,7 @@ inline bool apply_config_key(Config& c, const std::string& k, const std::string&
     if (k == "gruan_correction" || k == "gruan-correction") { flag(c.enabled); return true; }
     if (k == "gruan_pendulum_ms" || k == "gruan-pendulum-ms") { num(c.pendulum_ms); return true; }
     if (k == "gruan_albedo" || k == "gruan-albedo") { num(c.albedo); return true; }
+    if (k == "gruan_display" || k == "gruan-display") { flag(c.display); return true; }
     if (k == "gruan_rh_timelag" || k == "gruan-rh-timelag") { flag(c.rh_timelag); return true; }
     return false;
 }

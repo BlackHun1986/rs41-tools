@@ -572,7 +572,7 @@
     const cTemp = $("#c-temp"), cHum = $("#c-hum"), cTime = $("#c-time"), cMap = $("#c-map");
     if (!cTemp) return;
     // GRUAN-style 보정선: 원시(파랑) + 보정(빨강) 겹쳐 그리기. 보정값이 없거나 끄면 기존 그대로.
-    const gOn = gruanOn() && pts.some(p => Number.isFinite(p.t_corr) || Number.isFinite(p.rh_corr));
+    const gOn = data.gruan_display === true && gruanOn() && pts.some(p => Number.isFinite(p.t_corr) || Number.isFinite(p.rh_corr));
     if (gOn) {
       const prof = (key) => pts.filter(p => Number.isFinite(p.alt) && Number.isFinite(p[key])).map(p => ({ x: p[key], y: p.alt }));
       const pair = (rawKey, corrKey) => [
@@ -630,6 +630,10 @@
         if (Number.isFinite(g.rh_corr)) gt += " · RH " + g.rh_corr.toFixed(1) + "%";
       }
       setText("v-gruan", gt);
+      const show = data.gruan_display === true;  // 설정 gruan_display=1 일 때만 보인다 (기본 숨김)
+      const sgEl = $("#stat-gruan"), tgEl = $("#gruan-toggle");
+      if (sgEl) sgEl.style.display = show ? "" : "none";
+      if (tgEl) tgEl.style.display = show ? "block" : "none";
     }
     setText("v-pres", fmt(st.pressure, 1, "hPa"));
     setText("v-batt", fmt(st.batt, 1, "V"));
@@ -691,7 +695,7 @@
       dl.href = "/api/download?file=" + encodeURIComponent(data.file);
       dl.style.display = "inline-block";
       const dg = $("#dl-gruan");
-      if (dg && /\.csv$/i.test(data.file) && (data.points || []).some(p => Number.isFinite(p.t_corr))) {
+      if (dg && data.gruan_display === true && /\.csv$/i.test(data.file) && (data.points || []).some(p => Number.isFinite(p.t_corr))) {
         dg.href = "/api/download?gruan=1&file=" + encodeURIComponent(data.file);
         dg.style.display = "inline-block";
       } else if (dg) dg.style.display = "none";

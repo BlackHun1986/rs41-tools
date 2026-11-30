@@ -609,6 +609,7 @@ static std::string flight_payload(const std::string& file, const std::vector<rs4
     o << "{\"ok\":true,\"file\":\"" << json_escape(file) << "\""
       << ",\"source\":\"" << json_escape(source) << "\""
       << cursor
+      << ",\"gruan_display\":" << (rs41gruan::global_config().enabled && rs41gruan::global_config().display ? "true" : "false")
       << ",\"status\":" << status_from_rows(rows, source, live)
       << ",\"xdata\":" << xdata_latest_json(rows)
       << ",\"xdata_fields\":" << xdata_fields_json(rows)
@@ -633,6 +634,7 @@ static std::string incremental_payload(const std::string& file, const std::vecto
       << ",\"source\":\"" << json_escape(source) << "\""
       << ",\"incremental\":true,\"reset\":false,\"since\":" << since
       << cursor_json(epoch, base, total)
+      << ",\"gruan_display\":" << (rs41gruan::global_config().enabled && rs41gruan::global_config().display ? "true" : "false")
       << ",\"status\":" << status_from_rows(rows, source, live)
       << ",\"xdata\":" << xdata_latest_json(rows)
       << ",\"points\":";
