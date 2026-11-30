@@ -115,6 +115,11 @@ struct Telemetry {
     std::array<EgModule, kEgModuleCount> eg{};
     // 웹 뷰어 표시용: 이 행의 EG 패킷 중 직전과 똑같은(헥스+카운트) 반복이 있어 뺐음 (StaleXdataFilter).
     bool xdata_stale = false;
+    // GRUAN-style 보정 (gruan_corr.hpp). 원시 temp/humidity 는 그대로 두고 따로 채운다. 없으면 NAN.
+    double t_corr = NAN;   // 복사 보정 온도 (°C)
+    double dt_rad = NAN;   // 복사 오차 (K), t_corr = temp - dt_rad
+    double rh_corr = NAN;  // 시간지연 + 복사 보정 습도 (%)
+    double sun_el = NAN;   // 태양 고도각 (°)
 };
 
 inline std::string trim(std::string s) {

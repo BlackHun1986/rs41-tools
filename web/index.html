@@ -42,7 +42,7 @@
   })();
   </script>
   <title>멀티 라디오존데 뷰어</title>
-  <link rel="stylesheet" href="/style.css?v=20261129g">
+  <link rel="stylesheet" href="/style.css?v=20261130a">
 </head>
 <body>
   <header>
@@ -68,6 +68,8 @@
       <h2>비행 목록</h2>
       <ul class="flight-list" id="flights"></ul>
       <a class="btn" id="dl" href="#" style="display:none">CSV 다운로드</a>
+      <a class="btn" id="dl-gruan" href="#" style="display:none" title="원시 열 + GRUAN-style 보정 4열(맨 끝)">CSV + GRUAN 보정</a>
+      <label class="gruan-toggle"><input type="checkbox" id="gruan-on"> 그래프에 GRUAN 보정선</label>
       <h2 class="edt-head">비행 EDT <span class="edt-hint">자동 감지 · 다운로드</span></h2>
       <ul class="flight-list edt-list" id="edts"><li class="empty">불러오는 중…</li></ul>
     </aside>
@@ -99,6 +101,7 @@
           <div class="stat"><div class="k">고도</div><div class="v" id="v-alt">—</div></div>
           <div class="stat"><div class="k">온도</div><div class="v" id="v-temp">—</div></div>
           <div class="stat"><div class="k">습도</div><div class="v" id="v-rh">—</div></div>
+          <div class="stat" id="stat-gruan" title="GRUAN-style 근사 보정 (공식 GRUAN GDP 아님). 원시값은 그대로 둡니다."><div class="k">GRUAN 보정</div><div class="v" id="v-gruan" style="font-size:13px">—</div></div>
           <div class="stat"><div class="k">기압</div><div class="v" id="v-pres">—</div></div>
           <div class="stat"><div class="k">배터리</div><div class="v" id="v-batt">—</div></div>
           <div class="stat" id="stat-gps"><div class="k">GPS</div><div class="v" id="v-gps">—</div></div>
@@ -178,7 +181,7 @@
     </div>
   </div>
   <div class="foot">이 뷰어는 인증이 없습니다. 신뢰할 수 있는 유선/로컬 네트워크에서만 사용하세요. 파란색=상승, 주황색=하강.</div>
-  <script src="/app.js?v=20261129g"></script>
-  <script src="/scanner.js?v=20261129g"></script>
+  <script src="/app.js?v=20261130a"></script>
+  <script src="/scanner.js?v=20261130a"></script>
 </body>
 </html>

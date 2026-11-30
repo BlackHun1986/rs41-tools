@@ -15,7 +15,9 @@
 // EDT 열은 아래 kEdtColumns 표에 한 줄씩 있다. 순서/선택은 edt_columns=키,키,... 로 바꾼다.
 #pragma once
 #include "rs41_common.hpp"
+#include "gruan_corr.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <functional>
@@ -224,9 +226,16 @@ inline const std::vector<Column>& edt_columns() {
              return rs41::valid_batt(c.r.batt_v) ? num(c.r.batt_v, 1, m) : m; }},
         {"gas", "EG1 Gas", "ppb", [](const RowCtx& c, const std::string& m) {
              return c.r.eg[0].has ? num(c.r.eg[0].gas_ppb, 1, m) : m; }},
+        // GRUAN-style 보정 (gruan_corr.hpp). gruan_correction=1 이면 맨 끝에 자동으로 붙는다.
+        {"t_gruan", "Temp GRUAN", "degC", [](const RowCtx& c, const std::string& m) { return num(c.r.t_corr, 2, m); }},
+        {"dt_rad", "dT rad", "K", [](const RowCtx& c, const std::string& m) { return num(c.r.dt_rad, 3, m); }},
+        {"rh_gruan", "RH GRUAN", "%", [](const RowCtx& c, const std::string& m) { return num(c.r.rh_corr, 1, m); }},
+        {"sun_el", "SunElev", "deg", [](const RowCtx& c, const std::string& m) { return num(c.r.sun_el, 1, m); }},
     };
     return cols;
 }
+
+inline std::vector<std::string> gruan_columns() { return {"t_gruan", "dt_rad", "rh_gruan", "sun_el"}; }
 
 inline std::vector<std::string> default_columns() {
     return {"elapsed", "time", "p", "t", "rh", "dewp", "wspd", "wdir", "ecomp", "ncomp",
@@ -263,7 +272,13 @@ inline std::string edt_filename(const std::vector<rs41::Telemetry>& rows, const 
 inline std::string edt_text(const std::vector<rs41::Telemetry>& rows, const Flight& f, const Config& cfg) {
     const auto& all = edt_columns();
     std::vector<const Column*> cols;
-    for (const auto& k : cfg.columns.empty() ? default_columns() : cfg.columns) {
+    auto keys = cfg.columns.empty() ? default_columns() : cfg.columns;
+    const bool gruan = rs41gruan::global_config().enabled;
+    if (gruan) {
+        for (const auto& g : gruan_columns())
+            if (std::find(keys.begin(), keys.end(), g) == keys.end()) keys.push_back(g);
+    }
+    for (const auto& k : keys) {
         for (const auto& c : all) if (k == c.key) { cols.push_back(&c); break; }
     }
     const auto& L = rows[f.start];
@@ -288,6 +303,9 @@ inline std::string edt_text(const std::vector<rs41::Telemetry>& rows, const Flig
     o << "Detection" << S << "rise/fall " << cfg.n_frames << " consecutive GPS frames, end="
       << (cfg.end_at_peak ? "peak" : "detect") << "\n";
     o << "Records" << S << n << "\n";
+    if (gruan)
+        o << "Correction" << S << "Temp/RH GRUAN = GRUAN-style approximation (von Rohden 2022 radiation, "
+          << "clear-sky irradiance model, RH time-lag); raw Temp/RH unchanged; not official RS41-GDP\n";
     o << "\n";
     for (size_t i = 0; i < cols.size(); ++i) o << (i ? S : "") << cols[i]->header;
     o << "\n";

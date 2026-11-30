@@ -61,6 +61,11 @@ endif()
 add_executable(test_flight tests/test_flight.cpp)
 target_include_directories(test_flight PRIVATE ${RS41_INCLUDE})
 
+if(UNIX)
+  add_executable(test_gruan tests/test_gruan.cpp)
+  target_include_directories(test_gruan PRIVATE ${RS41_INCLUDE})
+endif()
+
 add_executable(test_iqdec tests/test_iqdec.cpp)
 target_include_directories(test_iqdec PRIVATE ${RS41_INCLUDE})
 

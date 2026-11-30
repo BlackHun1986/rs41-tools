@@ -9,6 +9,7 @@
 #include "rs41_csv.hpp"
 #include "rs41_rx_runtime.hpp"
 #include "rs41_flight.hpp"
+#include "gruan_corr.hpp"
 #include "xdata.hpp"
 
 // 열린 페이지마다 /api/stream(SSE) 이 작업 스레드 하나를 최대 10 분 붙잡는다.
@@ -131,6 +132,10 @@ static std::string point_json(const rs41::Telemetry& t) {
       << ",\"gps_valid\":" << (t.gps_valid ? "true" : "false")
       << ",\"sats\":" << json_int(t.sats)
       << ",\"batt\":" << json_num(t.batt_v, 2)
+      << ",\"t_corr\":" << json_num(t.t_corr, 2)
+      << ",\"dt_rad\":" << json_num(t.dt_rad, 3)
+      << ",\"rh_corr\":" << json_num(t.rh_corr, 1)
+      << ",\"sun_el\":" << json_num(t.sun_el, 1)
       << ",\"aux\":\"" << json_escape(t.aux_data) << "\""
       << ",\"xdata_ids\":\"" << json_escape(t.xdata_ids) << "\""
       << ",\"xdata_stale\":" << (t.xdata_stale ? "true" : "false")
@@ -180,7 +185,11 @@ static std::string point_json_lite(const rs41::Telemetry& t) {
       << ",\"pressure\":" << json_num(t.pressure, 2)
       << ",\"gps_valid\":" << (t.gps_valid ? "true" : "false")
       << ",\"sats\":" << json_int(t.sats)
-      << ",\"batt\":" << json_num(t.batt_v, 2);
+      << ",\"batt\":" << json_num(t.batt_v, 2)
+      << ",\"t_corr\":" << json_num(t.t_corr, 2)
+      << ",\"dt_rad\":" << json_num(t.dt_rad, 3)
+      << ",\"rh_corr\":" << json_num(t.rh_corr, 1)
+      << ",\"sun_el\":" << json_num(t.sun_el, 1);
     if (!t.xdata_ids.empty()) o << ",\"xdata_ids\":\"" << json_escape(t.xdata_ids) << "\"";
     if (t.xdata_stale) o << ",\"xstale\":1";
     bool any = false;
@@ -322,6 +331,10 @@ static std::string status_from_rows(const std::vector<rs41::Telemetry>& rows,
       << ",\"gps_valid\":" << (!rows.empty() && t.gps_valid ? "true" : "false")
       << ",\"sats\":" << json_int(t.sats)
       << ",\"batt\":" << json_num(t.batt_v, 2)
+      << ",\"t_corr\":" << json_num(t.t_corr, 2)
+      << ",\"dt_rad\":" << json_num(t.dt_rad, 3)
+      << ",\"rh_corr\":" << json_num(t.rh_corr, 1)
+      << ",\"sun_el\":" << json_num(t.sun_el, 1)
       << ",\"has_data\":" << (rows.empty() ? "false" : "true")
       << ",\"source\":\"" << json_escape(source) << "\""
       << ",\"eg_modules\":" << eg_modules_json(t)
@@ -362,6 +375,7 @@ public:
     static constexpr size_t kLiveTrim = 8640;
 
     rs41::StaleXdataFilter live_stale;  // 라이브 프레임의 반복 XDATA 표시 (mu 로 보호)
+    rs41gruan::Processor live_gruan;    // 라이브 프레임 GRUAN-style 보정 (mu 로 보호)
 
     std::map<std::string, std::shared_ptr<const CachedCsv>> cache;  // key = basename
     std::mutex csv_mu;  // HTTP 스레드 여러 개가 같이 쓴다
@@ -380,6 +394,7 @@ public:
             return;
         }
         live_stale.apply(t);
+        live_gruan.process(t);
         live.push_back(std::move(t));
         if (live.size() > kLiveMax) {
             live.erase(live.begin(), live.begin() + static_cast<std::ptrdiff_t>(kLiveTrim));
@@ -419,6 +434,8 @@ public:
         if (!live.empty()) return 0;
         live = std::move(rows);
         live_stale.prime(live);
+        live_gruan.reset();
+        for (auto& r : live) live_gruan.process(r);
         live_dirty = true;
         return live.size();
     }
@@ -515,6 +532,7 @@ public:
                 for (auto& r : c->load.rows) f.apply(r);
                 c->stale_rows = f.stale_rows;
             }
+            rs41gruan::apply(c->load.rows);  // GRUAN-style 보정값을 따로 채운다 (원시값·파일은 그대로)
             c->mtime = mt;
             c->ok = true;
             cache[basename] = c;
@@ -908,7 +926,7 @@ int main(int argc, char** argv) {
                 udp_listen = std::stoi(v);
             } else if (k == "edt_enabled" || k == "edt-enabled") {
                 edt_enabled = !(v == "0" || rs41::to_lower(v) == "false" || rs41::to_lower(v) == "no");
-            } else {
+            } else if (!rs41gruan::apply_config_key(rs41gruan::global_config(), k, v)) {
                 rs41flight::apply_config_key(flight_cfg, k, v);
             }
         }
@@ -1137,12 +1155,30 @@ int main(int argc, char** argv) {
             res.set_content("not found", "text/plain");
             return;
         }
+        const std::string ext = rs41::to_lower(fs::path(path).extension().string());
+        const bool want_gruan = req.has_param("gruan") && req.get_param_value("gruan") != "0";
+        if (want_gruan && ext == ".csv" && rs41gruan::global_config().enabled) {
+            // 원시 CSV 열은 그대로, GRUAN-style 보정 4 열을 맨 끝에 붙인 사본 (파일은 건드리지 않음)
+            const auto c = store.get_csv(fs::path(path).filename().string());
+            if (c) {
+                auto strip_nl = [](std::string x) { while (!x.empty() && (x.back() == '\n' || x.back() == '\r')) x.pop_back(); return x; };
+                auto f = [](double v, int p) { if (!std::isfinite(v)) return std::string(); char b[32]; std::snprintf(b, sizeof b, "%.*f", p, v); return std::string(b); };
+                std::ostringstream o;
+                o << strip_nl(rs41::csv_header_line(true)) << ",t_gruan_c,dt_rad_k,rh_gruan_pct,sun_el_deg\n";
+                for (const auto& r : c->load.rows)
+                    o << strip_nl(rs41::telemetry_to_csv_line(r, true)) << "," << f(r.t_corr, 2) << "," << f(r.dt_rad, 3)
+                      << "," << f(r.rh_corr, 1) << "," << f(r.sun_el, 1) << "\n";
+                const std::string stem = fs::path(path).stem().string();
+                res.set_header("Content-Disposition", "attachment; filename=\"" + stem + "_gruan.csv\"");
+                res.set_content(o.str(), "text/csv; charset=utf-8");
+                return;
+            }
+        }
         std::ifstream in(path, std::ios::binary);
         std::ostringstream ss;
         ss << in.rdbuf();
         res.set_header("Content-Disposition",
                        "attachment; filename=\"" + fs::path(path).filename().string() + "\"");
-        const std::string ext = rs41::to_lower(fs::path(path).extension().string());
         res.set_content(ss.str(), ext == ".csv" ? "text/csv; charset=utf-8" : "text/plain; charset=utf-8");
     });
 

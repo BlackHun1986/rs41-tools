@@ -131,6 +131,19 @@
     ctx.stroke();
   }
 
+  function gruanOn() {
+    try { return localStorage.getItem("rs41_gruan") !== "0"; } catch (e) { return true; }
+  }
+  document.addEventListener("DOMContentLoaded", () => {
+    const cb = document.getElementById("gruan-on");
+    if (!cb) return;
+    cb.checked = gruanOn();
+    cb.addEventListener("change", () => {
+      try { localStorage.setItem("rs41_gruan", cb.checked ? "1" : "0"); } catch (e) {}
+      if (state.data) { resetYScales(); renderBasicCharts(state.data); }
+    });
+  });
+
   function drawChart(canvas, series, opts) {
     // 모바일 화면에서 접어 둔(display:none) 그래프는 그리지 않는다. 보일 때 다시 그린다.
     if (!canvas || (isMobileView() && canvas.offsetParent === null)) return;
@@ -558,15 +571,32 @@
     }
     const cTemp = $("#c-temp"), cHum = $("#c-hum"), cTime = $("#c-time"), cMap = $("#c-map");
     if (!cTemp) return;
-    drawChart(cTemp, tseries, { xlabel: "온도 (°C)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
-    drawChart(cHum, hseries, { xlabel: "상대습도 (%)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
+    // GRUAN-style 보정선: 원시(파랑) + 보정(빨강) 겹쳐 그리기. 보정값이 없거나 끄면 기존 그대로.
+    const gOn = gruanOn() && pts.some(p => Number.isFinite(p.t_corr) || Number.isFinite(p.rh_corr));
+    if (gOn) {
+      const prof = (key) => pts.filter(p => Number.isFinite(p.alt) && Number.isFinite(p[key])).map(p => ({ x: p[key], y: p.alt }));
+      const pair = (rawKey, corrKey) => [
+        { points: prof(rawKey), color: "#1f4e8c", label: "원시" },
+        { points: prof(corrKey), color: "#c0392b", label: "GRUAN 보정" }];
+      drawChart(cTemp, pair("temp", "t_corr"), { xlabel: "온도 (°C)", yMin0: true, overlay: true, legend: true, emptyText: noAlt });
+      drawChart(cHum, pair("humidity", "rh_corr"), { xlabel: "상대습도 (%)", yMin0: true, overlay: true, legend: true, emptyText: noAlt });
+    } else {
+      drawChart(cTemp, tseries, { xlabel: "온도 (°C)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
+      drawChart(cHum, hseries, { xlabel: "상대습도 (%)", yMin0: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
+    }
     drawChart(cTime, aseries, { xlabel: "시각 (UTC)", yMin0: true, xTime: true, split: true, colors: ["#1f4e8c", "#d35400"], emptyText: noAlt });
     drawMap(cMap, pts, state.nogps ? "GPS 없음 — 위치 데이터 없음" : "위치 데이터 없음");
     const trend = (key) => pts.filter(p => Number.isFinite(p[key]) && Number.isFinite(tOf(p)))
       .map(p => ({ x: tOf(p), y: p[key] }));
     const tOpts = (label) => ({ xlabel: label, xTime: true, colors: ["#1f4e8c"], emptyText: "아직 값 없음" });
-    drawChart($("#c-t-time"), trend("temp"), tOpts("시각 (UTC)"));
-    drawChart($("#c-rh-time"), trend("humidity"), tOpts("시각 (UTC)"));
+    if (gOn) {
+      const two = (a, b) => [{ points: trend(a), color: "#1f4e8c", label: "원시" }, { points: trend(b), color: "#c0392b", label: "GRUAN 보정" }];
+      drawChart($("#c-t-time"), two("temp", "t_corr"), { xlabel: "시각 (UTC)", xTime: true, legend: true, emptyText: "아직 값 없음" });
+      drawChart($("#c-rh-time"), two("humidity", "rh_corr"), { xlabel: "시각 (UTC)", xTime: true, legend: true, emptyText: "아직 값 없음" });
+    } else {
+      drawChart($("#c-t-time"), trend("temp"), tOpts("시각 (UTC)"));
+      drawChart($("#c-rh-time"), trend("humidity"), tOpts("시각 (UTC)"));
+    }
     drawChart($("#c-batt-time"), trend("batt"), tOpts("시각 (UTC)"));
   }
 
@@ -586,6 +616,21 @@
     setText("v-alt", fmt(st.alt, 1, "m"));
     setText("v-temp", fmt(st.temp, 1, "°C"));
     setText("v-rh", fmt(st.humidity, 1, "%"));
+    {
+      // 마지막 프레임의 보정값 (프레임마다 빠질 수 있어 최근 값으로)
+      const pl = data.points || [];
+      let g = null;
+      for (let i = pl.length - 1; i >= 0 && i >= pl.length - 30; i--) if (Number.isFinite(pl[i].t_corr) || Number.isFinite(pl[i].sun_el)) { g = pl[i]; break; }
+      let gt = "—";
+      if (g) {
+        const sun = Number.isFinite(g.sun_el) ? "태양 " + g.sun_el.toFixed(0) + "°" : "";
+        if (Number.isFinite(g.dt_rad) && g.dt_rad > 0) gt = fmt(g.t_corr, 2, "°C") + " (−" + g.dt_rad.toFixed(2) + " K) " + sun;
+        else if (Number.isFinite(g.t_corr)) gt = "야간 · 보정 0 " + sun;
+        else gt = sun || "—";
+        if (Number.isFinite(g.rh_corr)) gt += " · RH " + g.rh_corr.toFixed(1) + "%";
+      }
+      setText("v-gruan", gt);
+    }
     setText("v-pres", fmt(st.pressure, 1, "hPa"));
     setText("v-batt", fmt(st.batt, 1, "V"));
     const hasData = st.has_data !== false && (st.serial || st.frame != null);
@@ -645,6 +690,11 @@
     if (data.file) {
       dl.href = "/api/download?file=" + encodeURIComponent(data.file);
       dl.style.display = "inline-block";
+      const dg = $("#dl-gruan");
+      if (dg && /\.csv$/i.test(data.file) && (data.points || []).some(p => Number.isFinite(p.t_corr))) {
+        dg.href = "/api/download?gruan=1&file=" + encodeURIComponent(data.file);
+        dg.style.display = "inline-block";
+      } else if (dg) dg.style.display = "none";
     }
   }
 
