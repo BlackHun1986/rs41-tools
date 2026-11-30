@@ -38,7 +38,7 @@
 namespace rs41gruan {
 
 struct Config {
-    bool enabled = true;         // gruan_correction=1|0
+    bool enabled = false;        // gruan_correction=1|0 (기본 꺼짐: 계산·출력 안 함)
     double pendulum_ms = 0.0;    // gruan_pendulum_ms
     double albedo = 0.3;         // gruan_albedo (effective surface + cloud reflectance)
     double v_min_ms = 1.5;       // ventilation floor (pre-launch / float)

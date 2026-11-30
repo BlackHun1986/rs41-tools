@@ -50,6 +50,14 @@ static const rs41::Telemetry& at(const std::vector<rs41::Telemetry>& v, double h
 }
 
 int main() {
+    // 기본값은 꺼짐: 아무것도 계산하지 않는다
+    {
+        EXPECT(!rs41gruan::global_config().enabled, "default gruan_correction=0");
+        auto off = profile(1782010800.0, 31.9, 126.4, false);
+        rs41gruan::apply(off);
+        EXPECT(std::isnan(off[100].t_corr) && std::isnan(off[100].dt_rad) && std::isnan(off[100].rh_corr) && std::isnan(off[100].sun_el), "off -> no values");
+    }
+    rs41gruan::global_config().enabled = true;
     // 2020-06-11 11:00 UTC, Lindenberg (52.21N, 14.12E): the paper's Fig. 18 case (sun ~59 deg at 12 UTC)
     const double lind = 1591873200.0;
     // 2026-06-21 03:00 UTC = 12:00 KST, Korea west coast (31.9N, 126.4E); night = 15:00 UTC (00 KST)

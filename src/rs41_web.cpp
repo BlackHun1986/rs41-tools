@@ -131,12 +131,13 @@ static std::string point_json(const rs41::Telemetry& t) {
       << ",\"freq_mhz\":" << json_num(t.freq_mhz, 3)
       << ",\"gps_valid\":" << (t.gps_valid ? "true" : "false")
       << ",\"sats\":" << json_int(t.sats)
-      << ",\"batt\":" << json_num(t.batt_v, 2)
-      << ",\"t_corr\":" << json_num(t.t_corr, 2)
-      << ",\"dt_rad\":" << json_num(t.dt_rad, 3)
-      << ",\"rh_corr\":" << json_num(t.rh_corr, 1)
-      << ",\"sun_el\":" << json_num(t.sun_el, 1)
-      << ",\"aux\":\"" << json_escape(t.aux_data) << "\""
+      << ",\"batt\":" << json_num(t.batt_v, 2);
+    if (rs41gruan::global_config().enabled)
+        o << ",\"t_corr\":" << json_num(t.t_corr, 2)
+          << ",\"dt_rad\":" << json_num(t.dt_rad, 3)
+          << ",\"rh_corr\":" << json_num(t.rh_corr, 1)
+          << ",\"sun_el\":" << json_num(t.sun_el, 1);
+    o << ",\"aux\":\"" << json_escape(t.aux_data) << "\""
       << ",\"xdata_ids\":\"" << json_escape(t.xdata_ids) << "\""
       << ",\"xdata_stale\":" << (t.xdata_stale ? "true" : "false")
       << ",\"xdata\":";
@@ -185,11 +186,12 @@ static std::string point_json_lite(const rs41::Telemetry& t) {
       << ",\"pressure\":" << json_num(t.pressure, 2)
       << ",\"gps_valid\":" << (t.gps_valid ? "true" : "false")
       << ",\"sats\":" << json_int(t.sats)
-      << ",\"batt\":" << json_num(t.batt_v, 2)
-      << ",\"t_corr\":" << json_num(t.t_corr, 2)
-      << ",\"dt_rad\":" << json_num(t.dt_rad, 3)
-      << ",\"rh_corr\":" << json_num(t.rh_corr, 1)
-      << ",\"sun_el\":" << json_num(t.sun_el, 1);
+      << ",\"batt\":" << json_num(t.batt_v, 2);
+    if (rs41gruan::global_config().enabled)
+        o << ",\"t_corr\":" << json_num(t.t_corr, 2)
+          << ",\"dt_rad\":" << json_num(t.dt_rad, 3)
+          << ",\"rh_corr\":" << json_num(t.rh_corr, 1)
+          << ",\"sun_el\":" << json_num(t.sun_el, 1);
     if (!t.xdata_ids.empty()) o << ",\"xdata_ids\":\"" << json_escape(t.xdata_ids) << "\"";
     if (t.xdata_stale) o << ",\"xstale\":1";
     bool any = false;
@@ -330,12 +332,13 @@ static std::string status_from_rows(const std::vector<rs41::Telemetry>& rows,
       << ",\"pressure\":" << json_num(t.pressure, 2)
       << ",\"gps_valid\":" << (!rows.empty() && t.gps_valid ? "true" : "false")
       << ",\"sats\":" << json_int(t.sats)
-      << ",\"batt\":" << json_num(t.batt_v, 2)
-      << ",\"t_corr\":" << json_num(t.t_corr, 2)
-      << ",\"dt_rad\":" << json_num(t.dt_rad, 3)
-      << ",\"rh_corr\":" << json_num(t.rh_corr, 1)
-      << ",\"sun_el\":" << json_num(t.sun_el, 1)
-      << ",\"has_data\":" << (rows.empty() ? "false" : "true")
+      << ",\"batt\":" << json_num(t.batt_v, 2);
+    if (rs41gruan::global_config().enabled)
+        o << ",\"t_corr\":" << json_num(t.t_corr, 2)
+          << ",\"dt_rad\":" << json_num(t.dt_rad, 3)
+          << ",\"rh_corr\":" << json_num(t.rh_corr, 1)
+          << ",\"sun_el\":" << json_num(t.sun_el, 1);
+    o << ",\"has_data\":" << (rows.empty() ? "false" : "true")
       << ",\"source\":\"" << json_escape(source) << "\""
       << ",\"eg_modules\":" << eg_modules_json(t)
       << ",\"live\":" << (live ? "true" : "false")
@@ -394,7 +397,7 @@ public:
             return;
         }
         live_stale.apply(t);
-        live_gruan.process(t);
+        if (rs41gruan::global_config().enabled) live_gruan.process(t);
         live.push_back(std::move(t));
         if (live.size() > kLiveMax) {
             live.erase(live.begin(), live.begin() + static_cast<std::ptrdiff_t>(kLiveTrim));
@@ -435,7 +438,7 @@ public:
         live = std::move(rows);
         live_stale.prime(live);
         live_gruan.reset();
-        for (auto& r : live) live_gruan.process(r);
+        if (rs41gruan::global_config().enabled) for (auto& r : live) live_gruan.process(r);
         live_dirty = true;
         return live.size();
     }
@@ -532,7 +535,7 @@ public:
                 for (auto& r : c->load.rows) f.apply(r);
                 c->stale_rows = f.stale_rows;
             }
-            rs41gruan::apply(c->load.rows);  // GRUAN-style 보정값을 따로 채운다 (원시값·파일은 그대로)
+            if (rs41gruan::global_config().enabled) rs41gruan::apply(c->load.rows);  // GRUAN-style 보정값을 따로 채운다 (원시값·파일은 그대로)
             c->mtime = mt;
             c->ok = true;
             cache[basename] = c;
